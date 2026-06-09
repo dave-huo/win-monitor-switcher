@@ -1,253 +1,134 @@
-<div id="top"></div>
-<!--
-*** Thanks for checking out the Best-README-Template. If you have a suggestion
-*** that would make this better, please fork the repo and create a pull request
-*** or simply open an issue with the tag "enhancement".
-*** Don't forget to give the project a star!
-*** Thanks again! Now go create something AMAZING! :D
--->
+# Monitor Switcher
 
+A lightweight Windows system tray app to instantly switch monitor resolution, refresh rate, and DPI scale — no more digging through Settings → Display.
 
+## Features
 
-<!-- PROJECT SHIELDS -->
-<!--
-*** I'm using markdown "reference style" links for readability.
-*** Reference links are enclosed in brackets [ ] instead of parentheses ( ).
-*** See the bottom of this document for the declaration of the reference variables
-*** for contributors-url, forks-url, etc. This is an optional, concise syntax you may use.
-*** https://www.markdownguide.org/basic-syntax/#reference-style-links
--->
-[![Contributors][contributors-shield]][contributors-url]
-[![Forks][forks-shield]][forks-url]
-[![Stargazers][stars-shield]][stars-url]
-[![Issues][issues-shield]][issues-url]
-[![MIT License][license-shield]][license-url]
-[![LinkedIn][linkedin-shield]][linkedin-url]
+- **Left-click** tray icon → quick profile switcher (saved profiles only)
+- **Right-click** tray icon → full menu
+- **Resolution** — all preferred modes (≥ 1280px wide) per display
+- **DPI Scale** — 100% to 200%+ per display
+- **3 saved profiles** — snapshot all displays at once, restore with one click
+- **15-second countdown revert** — every change gives you a chance to roll back; auto-reverts if you don't confirm (safe against incompatible resolutions)
+- **Detects external changes** — if you change settings via Windows Settings, the app picks it up when you next open the menu and marks settings as unsaved
+- **Live tooltip** — hover the tray icon to see current resolution/scale
+- **No admin rights required**
+- **No install required** — single `.exe`
 
+## Menu Layout
 
+### Left-click (quick profiles)
+```
+  1920×1080  60Hz  ·  125%
+─────────────────────────────
+✓ Profile 1:  1920×1080 @60Hz · 125%
+  Profile 2:  2560×1440 @60Hz · 100%
+  (Profile 3 hidden if empty)
+```
 
-<!-- PROJECT LOGO -->
-<br />
-<div align="center">
-  <a href="https://github.com/othneildrew/Best-README-Template">
-    <img src="images/logo.png" alt="Logo" width="80" height="80">
-  </a>
+### Right-click (full menu)
+```
+  1920×1080  60Hz  ·  125%          ← current settings (read-only)
+─────────────────────────────
+✓ Profile 1:  1920×1080 @60Hz · 125%
+  Profile 2:  2560×1440 @60Hz · 100%
+  Profile 3  (empty)
+─────────────────────────────
+  💾 Unsaved changes — save a profile below   (shown after any change)
+Save to Profile 💾  ▶  Save as Profile 1 / 2 / 3
+─────────────────────────────
+Resolution        ▶  ✓ 1920×1080  60 Hz …
+Scale             ▶  ✓ 125% …
+─────────────────────────────
+  Version 0.01
+Quit
+```
+*(On multi-monitor setups, Resolution and Scale entries show "— Display 1", "— Display 2", etc.)*
 
-  <h3 align="center">Best-README-Template</h3>
+## Revert Dialog
 
-  <p align="center">
-    An awesome README template to jumpstart your projects!
-    <br />
-    <a href="https://github.com/othneildrew/Best-README-Template"><strong>Explore the docs »</strong></a>
-    <br />
-    <br />
-    <a href="https://github.com/othneildrew/Best-README-Template">View Demo</a>
-    ·
-    <a href="https://github.com/othneildrew/Best-README-Template/issues">Report Bug</a>
-    ·
-    <a href="https://github.com/othneildrew/Best-README-Template/issues">Request Feature</a>
-  </p>
-</div>
+After every resolution or scale change a dialog appears:
 
+```
+┌─────────────────────────────────────┐
+│   Keep these display settings?      │
+│   Reverting automatically in 15 s…  │
+│                                     │
+│  [ ✓ Keep Settings ]  [ ↩ Revert ]  │
+└─────────────────────────────────────┘
+```
 
+Click **Keep Settings** to confirm, **Revert** (or just wait) to undo.
 
-<!-- TABLE OF CONTENTS -->
-<details>
-  <summary>Table of Contents</summary>
-  <ol>
-    <li>
-      <a href="#about-the-project">About The Project</a>
-      <ul>
-        <li><a href="#built-with">Built With</a></li>
-      </ul>
-    </li>
-    <li>
-      <a href="#getting-started">Getting Started</a>
-      <ul>
-        <li><a href="#prerequisites">Prerequisites</a></li>
-        <li><a href="#installation">Installation</a></li>
-      </ul>
-    </li>
-    <li><a href="#usage">Usage</a></li>
-    <li><a href="#roadmap">Roadmap</a></li>
-    <li><a href="#contributing">Contributing</a></li>
-    <li><a href="#license">License</a></li>
-    <li><a href="#contact">Contact</a></li>
-    <li><a href="#acknowledgments">Acknowledgments</a></li>
-  </ol>
-</details>
+## Profiles
 
+Profiles are stored in `%APPDATA%\MonitorSwitcher\profiles.json`. Each profile captures **resolution, refresh rate, and DPI scale** for every active display at the time of saving.
 
+To save: right-click → **Save to Profile 💾** → pick a slot.  
+To apply: left-click or right-click → pick a profile.
 
-<!-- ABOUT THE PROJECT -->
-## About The Project
+## Requirements
 
-[![Product Name Screen Shot][product-screenshot]](https://example.com)
+| Requirement | Details |
+|---|---|
+| OS | Windows 10 or Windows 11 |
+| Python | 3.9+ (only needed to build from source) |
+| Admin rights | Not required |
 
-There are many great README templates available on GitHub; however, I didn't find one that really suited my needs so I created this enhanced one. I want to create a README template so amazing that it'll be the last one you ever need -- I think this is it.
+## Running from Source
 
-Here's why:
-* Your time should be focused on creating something amazing. A project that solves a problem and helps others
-* You shouldn't be doing the same tasks over and over like creating a README from scratch
-* You should implement DRY principles to the rest of your life :smile:
+```bash
+# 1. Clone / download the project
+cd "win-monitor-switcher"
 
-Of course, no one template will serve all projects since your needs may be different. So I'll be adding more in the near future. You may also suggest changes by forking this repo and creating a pull request or opening an issue. Thanks to all the people have contributed to expanding this template!
+# 2. Install dependencies
+pip install pystray pillow
 
-Use the `BLANK_README.md` to get started.
+# 3. Run
+python monitor_switcher.py
+```
 
-<p align="right">(<a href="#top">back to top</a>)</p>
+## Building a Standalone Executable
 
+```bash
+pip install pyinstaller
 
+python -m PyInstaller --onefile --windowed --name MonitorSwitcher monitor_switcher.py
+```
 
-### Built With
+Output: `dist\MonitorSwitcher.exe` (~16 MB, no Python install needed on target machine).
 
-This section should list any major frameworks/libraries used to bootstrap your project. Leave any add-ons/plugins for the acknowledgements section. Here are a few examples.
+## Auto-start with Windows
 
-* [Next.js](https://nextjs.org/)
-* [React.js](https://reactjs.org/)
-* [Vue.js](https://vuejs.org/)
-* [Angular](https://angular.io/)
-* [Svelte](https://svelte.dev/)
-* [Laravel](https://laravel.com)
-* [Bootstrap](https://getbootstrap.com)
-* [JQuery](https://jquery.com)
+1. Press **Win + R**, type `shell:startup`, press Enter
+2. Drop a shortcut to `MonitorSwitcher.exe` into that folder
 
-<p align="right">(<a href="#top">back to top</a>)</p>
+## Project Structure
 
+```
+win-monitor-switcher\
+├── monitor_switcher.py   # main application
+├── MonitorSwitcher.spec  # PyInstaller spec (auto-generated)
+├── build\                # PyInstaller build cache
+├── dist\
+│   └── MonitorSwitcher.exe   # distributable binary
+└── README.md
+```
 
+## Uninstalling / Removing App Data
 
-<!-- GETTING STARTED -->
-## Getting Started
+### From within the app
+Right-click the tray icon → **Clear Saved Profiles** — this deletes `%APPDATA%\MonitorSwitcher\profiles.json` and resets all 3 profile slots to empty.
 
-This is an example of how you may give instructions on setting up your project locally.
-To get a local copy up and running follow these simple example steps.
-
-### Prerequisites
-
-This is an example of how to list things you need to use the software and how to install them.
-* npm
-  ```sh
-  npm install npm@latest -g
-  ```
-
-### Installation
-
-_Below is an example of how you can instruct your audience on installing and setting up your app. This template doesn't rely on any external dependencies or services._
-
-1. Get a free API Key at [https://example.com](https://example.com)
-2. Clone the repo
-   ```sh
-   git clone https://github.com/your_username_/Project-Name.git
+### Full manual removal
+1. Delete `MonitorSwitcher.exe` (wherever you placed it)
+2. Remove the startup shortcut if you added one: open `shell:startup` and delete it
+3. Delete the data folder:
    ```
-3. Install NPM packages
-   ```sh
-   npm install
+   %APPDATA%\MonitorSwitcher\
    ```
-4. Enter your API in `config.js`
-   ```js
-   const API_KEY = 'ENTER YOUR API';
-   ```
+   (Paste that path into Explorer's address bar, or run `rd /s /q "%APPDATA%\MonitorSwitcher"` in a command prompt)
 
-<p align="right">(<a href="#top">back to top</a>)</p>
+That's everything — no registry entries, no services, nothing else is written to disk.
 
 
-
-<!-- USAGE EXAMPLES -->
-## Usage
-
-Use this space to show useful examples of how a project can be used. Additional screenshots, code examples and demos work well in this space. You may also link to more resources.
-
-_For more examples, please refer to the [Documentation](https://example.com)_
-
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-
-
-<!-- ROADMAP -->
-## Roadmap
-
-- [x] Add Changelog
-- [x] Add back to top links
-- [ ] Add Additional Templates w/ Examples
-- [ ] Add "components" document to easily copy & paste sections of the readme
-- [ ] Multi-language Support
-    - [ ] Chinese
-    - [ ] Spanish
-
-See the [open issues](https://github.com/othneildrew/Best-README-Template/issues) for a full list of proposed features (and known issues).
-
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-
-
-<!-- CONTRIBUTING -->
-## Contributing
-
-Contributions are what make the open source community such an amazing place to learn, inspire, and create. Any contributions you make are **greatly appreciated**.
-
-If you have a suggestion that would make this better, please fork the repo and create a pull request. You can also simply open an issue with the tag "enhancement".
-Don't forget to give the project a star! Thanks again!
-
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the Branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
-
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-
-
-<!-- LICENSE -->
-## License
-
-Distributed under the MIT License. See `LICENSE.txt` for more information.
-
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-
-
-<!-- CONTACT -->
-## Contact
-
-Your Name - [@your_twitter](https://twitter.com/your_username) - email@example.com
-
-Project Link: [https://github.com/your_username/repo_name](https://github.com/your_username/repo_name)
-
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-
-
-<!-- ACKNOWLEDGMENTS -->
-## Acknowledgments
-
-Use this space to list resources you find helpful and would like to give credit to. I've included a few of my favorites to kick things off!
-
-* [Choose an Open Source License](https://choosealicense.com)
-* [GitHub Emoji Cheat Sheet](https://www.webpagefx.com/tools/emoji-cheat-sheet)
-* [Malven's Flexbox Cheatsheet](https://flexbox.malven.co/)
-* [Malven's Grid Cheatsheet](https://grid.malven.co/)
-* [Img Shields](https://shields.io)
-* [GitHub Pages](https://pages.github.com)
-* [Font Awesome](https://fontawesome.com)
-* [React Icons](https://react-icons.github.io/react-icons/search)
-
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-
-
-<!-- MARKDOWN LINKS & IMAGES -->
-<!-- https://www.markdownguide.org/basic-syntax/#reference-style-links -->
-[contributors-shield]: https://img.shields.io/github/contributors/othneildrew/Best-README-Template.svg?style=for-the-badge
-[contributors-url]: https://github.com/othneildrew/Best-README-Template/graphs/contributors
-[forks-shield]: https://img.shields.io/github/forks/othneildrew/Best-README-Template.svg?style=for-the-badge
-[forks-url]: https://github.com/othneildrew/Best-README-Template/network/members
-[stars-shield]: https://img.shields.io/github/stars/othneildrew/Best-README-Template.svg?style=for-the-badge
-[stars-url]: https://github.com/othneildrew/Best-README-Template/stargazers
-[issues-shield]: https://img.shields.io/github/issues/othneildrew/Best-README-Template.svg?style=for-the-badge
-[issues-url]: https://github.com/othneildrew/Best-README-Template/issues
-[license-shield]: https://img.shields.io/github/license/othneildrew/Best-README-Template.svg?style=for-the-badge
-[license-url]: https://github.com/othneildrew/Best-README-Template/blob/master/LICENSE.txt
-[linkedin-shield]: https://img.shields.io/badge/-LinkedIn-black.svg?style=for-the-badge&logo=linkedin&colorB=555
-[linkedin-url]: https://linkedin.com/in/othneildrew
-[product-screenshot]: images/screenshot.png

@@ -1,0 +1,931 @@
+"""
+Monitor Resolution & Scale Switcher — system tray app for Windows.
+
+Features:
+  • Change resolution + refresh rate per monitor
+  • Change DPI scale (100 % – 500 %) per monitor
+  • 3 saved profiles (resolution + scale per monitor)
+  • 15-second countdown revert after every change — auto-reverts if ignored
+No admin rights required.
+"""
+
+import ctypes
+import ctypes.wintypes as wintypes
+from ctypes import windll
+import json
+import os
+import threading
+import tkinter as tk
+
+import pystray
+from PIL import Image, ImageDraw
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# Constants                                                                   #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+ENUM_CURRENT_SETTINGS  = -1
+CDS_UPDATEREGISTRY     = 0x01
+DISP_CHANGE_SUCCESSFUL = 0
+DISP_CHANGE_RESTART    = 1
+QDC_ONLY_ACTIVE_PATHS  = 0x00000002
+ERROR_SUCCESS          = 0
+
+# Undocumented DisplayConfig DPI device-info types (work on Win10/11 without admin)
+DCIT_GET_SOURCE_NAME = 1
+DCIT_GET_DPI_SCALE   = 15
+DCIT_SET_DPI_SCALE   = 16
+
+# Index 0 → 100 %, index 1 → 125 %, …
+DPI_PERCENTS   = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500]
+PROFILE_COUNT  = 3
+REVERT_SECS    = 15
+APP_VERSION    = "0.02"
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# Config / profiles                                                           #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+_APPDATA    = os.environ.get("APPDATA", os.path.expanduser("~"))
+CONFIG_DIR  = os.path.join(_APPDATA, "MonitorSwitcher")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "profiles.json")
+os.makedirs(CONFIG_DIR, exist_ok=True)
+
+# True after the user confirms a change and has not yet saved it to a profile
+_unsaved_change = False
+
+
+def _load_profiles():
+    try:
+        with open(CONFIG_FILE, "r") as fh:
+            data = json.load(fh)
+        profiles = data.get("profiles", [])
+    except Exception:
+        profiles = []
+    while len(profiles) < PROFILE_COUNT:
+        profiles.append(None)
+    return profiles[:PROFILE_COUNT]
+
+
+def _save_profiles(profiles):
+    with open(CONFIG_FILE, "w") as fh:
+        json.dump({"profiles": profiles}, fh, indent=2)
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# Win32 structures                                                            #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+class DEVMODE(ctypes.Structure):
+    _fields_ = [
+        ("dmDeviceName",         ctypes.c_wchar * 32),
+        ("dmSpecVersion",        wintypes.WORD),
+        ("dmDriverVersion",      wintypes.WORD),
+        ("dmSize",               wintypes.WORD),
+        ("dmDriverExtra",        wintypes.WORD),
+        ("dmFields",             wintypes.DWORD),
+        ("dmPositionX",          ctypes.c_long),
+        ("dmPositionY",          ctypes.c_long),
+        ("dmDisplayOrientation", wintypes.DWORD),
+        ("dmDisplayFixedOutput", wintypes.DWORD),
+        ("dmColor",              ctypes.c_short),
+        ("dmDuplex",             ctypes.c_short),
+        ("dmYResolution",        ctypes.c_short),
+        ("dmTTOption",           ctypes.c_short),
+        ("dmCollate",            ctypes.c_short),
+        ("dmFormName",           ctypes.c_wchar * 32),
+        ("dmLogPixels",          wintypes.WORD),
+        ("dmBitsPerPel",         wintypes.DWORD),
+        ("dmPelsWidth",          wintypes.DWORD),
+        ("dmPelsHeight",         wintypes.DWORD),
+        ("dmDisplayFlags",       wintypes.DWORD),
+        ("dmDisplayFrequency",   wintypes.DWORD),
+        ("dmICMMethod",          wintypes.DWORD),
+        ("dmICMIntent",          wintypes.DWORD),
+        ("dmMediaType",          wintypes.DWORD),
+        ("dmDitherType",         wintypes.DWORD),
+        ("dmReserved1",          wintypes.DWORD),
+        ("dmReserved2",          wintypes.DWORD),
+        ("dmPanningWidth",       wintypes.DWORD),
+        ("dmPanningHeight",      wintypes.DWORD),
+    ]
+
+
+class DISPLAY_DEVICE(ctypes.Structure):
+    _fields_ = [
+        ("cb",           wintypes.DWORD),
+        ("DeviceName",   ctypes.c_wchar * 32),
+        ("DeviceString", ctypes.c_wchar * 128),
+        ("StateFlags",   wintypes.DWORD),
+        ("DeviceID",     ctypes.c_wchar * 128),
+        ("DeviceKey",    ctypes.c_wchar * 128),
+    ]
+
+
+class LUID(ctypes.Structure):
+    _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+
+class DCINFO_HEADER(ctypes.Structure):
+    _fields_ = [
+        ("type",      wintypes.DWORD),
+        ("size",      wintypes.UINT),
+        ("adapterId", LUID),
+        ("id",        wintypes.UINT),
+    ]
+
+
+class DCINFO_SOURCE_NAME(ctypes.Structure):
+    _fields_ = [
+        ("header",            DCINFO_HEADER),
+        ("viewGdiDeviceName", ctypes.c_wchar * 32),
+    ]
+
+
+class DCINFO_DPI_GET(ctypes.Structure):
+    _fields_ = [
+        ("header",      DCINFO_HEADER),
+        ("minScaleRel", ctypes.c_int32),
+        ("curScaleRel", ctypes.c_int32),
+        ("maxScaleRel", ctypes.c_int32),
+    ]
+
+
+class DCINFO_DPI_SET(ctypes.Structure):
+    _fields_ = [
+        ("header",   DCINFO_HEADER),
+        ("scaleRel", ctypes.c_int32),
+    ]
+
+
+class DC_PATH_SOURCE(ctypes.Structure):
+    _fields_ = [
+        ("adapterId",   LUID),
+        ("id",          wintypes.UINT),
+        ("modeInfoIdx", wintypes.UINT),
+        ("statusFlags", wintypes.UINT),
+    ]
+
+
+class DC_PATH_TARGET(ctypes.Structure):
+    _fields_ = [
+        ("adapterId",        LUID),
+        ("id",               wintypes.UINT),
+        ("modeInfoIdx",      wintypes.UINT),
+        ("outputTechnology", wintypes.DWORD),
+        ("rotation",         wintypes.DWORD),
+        ("scaling",          wintypes.DWORD),
+        ("refreshRate_N",    wintypes.UINT),
+        ("refreshRate_D",    wintypes.UINT),
+        ("scanLineOrdering", wintypes.DWORD),
+        ("targetAvailable",  wintypes.BOOL),
+        ("statusFlags",      wintypes.UINT),
+    ]
+
+
+class DC_PATH_INFO(ctypes.Structure):
+    _fields_ = [
+        ("sourceInfo", DC_PATH_SOURCE),
+        ("targetInfo", DC_PATH_TARGET),
+        ("flags",      wintypes.UINT),
+    ]
+
+
+# Opaque 64-byte placeholder — we only need it for buffer sizing
+class DC_MODE_INFO(ctypes.Structure):
+    _fields_ = [("_data", ctypes.c_byte * 64)]
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# Monitor enumeration                                                         #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+DISPLAY_DEVICE_ACTIVE = 0x00000001
+
+
+def get_monitors():
+    """Return list of active GDI device names (e.g. '\\\\.\\DISPLAY1')."""
+    monitors, i = [], 0
+    while True:
+        dd = DISPLAY_DEVICE()
+        dd.cb = ctypes.sizeof(dd)
+        if not windll.user32.EnumDisplayDevicesW(None, i, ctypes.byref(dd), 0):
+            break
+        if dd.StateFlags & DISPLAY_DEVICE_ACTIVE:
+            monitors.append(dd.DeviceName)
+        i += 1
+    return monitors
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# Resolution control                                                          #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+def get_current_resolution(device_name):
+    """Return (width, height, freq)."""
+    dm = DEVMODE()
+    dm.dmSize = ctypes.sizeof(dm)
+    windll.user32.EnumDisplaySettingsW(device_name, ENUM_CURRENT_SETTINGS, ctypes.byref(dm))
+    return (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency)
+
+
+def enumerate_resolutions(device_name, preferred_only=True):
+    """Sorted list of (width, height, freq) — 32-bit colour modes only.
+    When preferred_only=True, drops legacy sizes (< 1280 wide) like Windows Settings does."""
+    modes, i = set(), 0
+    dm = DEVMODE()
+    dm.dmSize = ctypes.sizeof(dm)
+    while windll.user32.EnumDisplaySettingsW(device_name, i, ctypes.byref(dm)):
+        if dm.dmBitsPerPel >= 32:
+            modes.add((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency))
+        i += 1
+    result = sorted(modes, key=lambda m: (-m[0], -m[1], -m[2]))
+    if preferred_only:
+        result = [m for m in result if m[0] >= 1280]
+    return result
+
+
+def apply_resolution(device_name, width, height, freq):
+    """Apply resolution + refresh rate. Returns True on success."""
+    dm = DEVMODE()
+    dm.dmSize = ctypes.sizeof(dm)
+    windll.user32.EnumDisplaySettingsW(device_name, ENUM_CURRENT_SETTINGS, ctypes.byref(dm))
+    dm.dmPelsWidth        = width
+    dm.dmPelsHeight       = height
+    dm.dmDisplayFrequency = freq
+    dm.dmFields = 0x00080000 | 0x00100000 | 0x00400000  # WIDTH | HEIGHT | FREQ
+    result = windll.user32.ChangeDisplaySettingsExW(
+        device_name, ctypes.byref(dm), None, CDS_UPDATEREGISTRY, None
+    )
+    return result in (DISP_CHANGE_SUCCESSFUL, DISP_CHANGE_RESTART)
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# DPI scale control  (undocumented DisplayConfig types 15/16)                #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+_source_cache: dict = {}
+_source_cache_lock = threading.Lock()
+
+
+def _get_display_sources(refresh=False):
+    """Return {gdi_device_name: (LUID, source_id)} for all active sources."""
+    with _source_cache_lock:
+        if _source_cache and not refresh:
+            return dict(_source_cache)
+
+    try:
+        num_paths = wintypes.UINT(0)
+        num_modes = wintypes.UINT(0)
+        if windll.user32.GetDisplayConfigBufferSizes(
+            QDC_ONLY_ACTIVE_PATHS, ctypes.byref(num_paths), ctypes.byref(num_modes)
+        ) != ERROR_SUCCESS or num_paths.value == 0:
+            return {}
+
+        paths = (DC_PATH_INFO * num_paths.value)()
+        modes = (DC_MODE_INFO * num_modes.value)()
+        if windll.user32.QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            ctypes.byref(num_paths), paths,
+            ctypes.byref(num_modes), modes,
+            None,
+        ) != ERROR_SUCCESS:
+            return {}
+
+        sources, seen = {}, set()
+        for path in paths:
+            src = path.sourceInfo
+            key = (src.adapterId.LowPart, src.adapterId.HighPart, src.id)
+            if key in seen:
+                continue
+            seen.add(key)
+            req = DCINFO_SOURCE_NAME()
+            req.header.type      = DCIT_GET_SOURCE_NAME
+            req.header.size      = ctypes.sizeof(req)
+            req.header.adapterId = src.adapterId
+            req.header.id        = src.id
+            if windll.user32.DisplayConfigGetDeviceInfo(ctypes.byref(req.header)) == ERROR_SUCCESS:
+                sources[req.viewGdiDeviceName] = (src.adapterId, src.id)
+
+        with _source_cache_lock:
+            _source_cache.clear()
+            _source_cache.update(sources)
+        return sources
+    except Exception:
+        # If anything fails, return empty dict to fall back to defaults
+        return {}
+
+
+def get_dpi_scale(device_name, retry_on_miss=True):
+    """Return (current_pct, [available_pcts]).  Falls back to (100, [100])."""
+    sources = _get_display_sources()
+    if device_name not in sources:
+        # If device not found and retry is enabled, refresh cache and try again
+        if retry_on_miss:
+            sources = _get_display_sources(refresh=True)
+            if device_name not in sources:
+                return 100, [100]
+        else:
+            return 100, [100]
+
+    try:
+        adapter_id, source_id = sources[device_name]
+        req = DCINFO_DPI_GET()
+        req.header.type      = DCIT_GET_DPI_SCALE
+        req.header.size      = ctypes.sizeof(req)
+        req.header.adapterId = adapter_id
+        req.header.id        = source_id
+        if windll.user32.DisplayConfigGetDeviceInfo(ctypes.byref(req.header)) != ERROR_SUCCESS:
+            return 100, [100]
+
+        lo  = max(0, req.minScaleRel)
+        hi  = min(len(DPI_PERCENTS) - 1, req.maxScaleRel)
+        cur = max(0, min(len(DPI_PERCENTS) - 1, req.curScaleRel))
+        available = [DPI_PERCENTS[i] for i in range(lo, hi + 1)]
+        return DPI_PERCENTS[cur], (available if available else [100])
+    except Exception:
+        return 100, [100]
+
+
+def set_dpi_scale(device_name, scale_pct):
+    """Set DPI scale percentage.  Returns True on success."""
+    sources = _get_display_sources(refresh=True)
+    if device_name not in sources or scale_pct not in DPI_PERCENTS:
+        return False
+
+    adapter_id, source_id = sources[device_name]
+    scale_idx = DPI_PERCENTS.index(scale_pct)
+    req = DCINFO_DPI_SET()
+    req.header.type      = DCIT_SET_DPI_SCALE
+    req.header.size      = ctypes.sizeof(req)
+    req.header.adapterId = adapter_id
+    req.header.id        = source_id
+    req.scaleRel         = scale_idx
+    return windll.user32.DisplayConfigSetDeviceInfo(ctypes.byref(req.header)) == ERROR_SUCCESS
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# Snapshot helpers                                                            #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+def capture_snapshot():
+    snap = {}
+    for dev in get_monitors():
+        w, h, freq   = get_current_resolution(dev)
+        scale, _     = get_dpi_scale(dev)
+        snap[dev]    = {"width": w, "height": h, "freq": freq, "scale": scale}
+    return snap
+
+
+def restore_snapshot(snap):
+    for dev, s in snap.items():
+        apply_resolution(dev, s["width"], s["height"], s["freq"])
+        set_dpi_scale(dev, s["scale"])
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# Countdown revert dialog                                                     #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+_dialog_lock = threading.Lock()
+
+
+def show_revert_dialog(on_keep, on_revert, secs=REVERT_SECS):
+    """Show a non-blocking countdown dialog.  Calls on_keep() or on_revert()."""
+    if not _dialog_lock.acquire(blocking=False):
+        # A dialog is already open — treat the new change as confirmed
+        on_keep()
+        return
+
+    def _run():
+        try:
+            root = tk.Tk()
+            root.title("Keep Display Settings?")
+            root.resizable(False, False)
+            root.attributes("-topmost", True)
+            root.configure(bg="#1e1e2e")
+
+            remaining = [secs]
+            kept      = [False]
+
+            outer = tk.Frame(root, bg="#1e1e2e", padx=24, pady=18)
+            outer.pack()
+
+            lbl = tk.Label(
+                outer,
+                text="",
+                font=("Segoe UI", 10),
+                fg="#cdd6f4",
+                bg="#1e1e2e",
+                justify="center",
+            )
+            lbl.pack(pady=(0, 14))
+
+            def refresh_label():
+                lbl.config(
+                    text=f"Keep these display settings?\n"
+                         f"Reverting automatically in {remaining[0]} s…"
+                )
+
+            def do_keep():
+                kept[0] = True
+                root.destroy()
+
+            def do_revert():
+                root.destroy()
+
+            def tick():
+                remaining[0] -= 1
+                refresh_label()
+                if remaining[0] <= 0:
+                    do_revert()
+                else:
+                    root.after(1000, tick)
+
+            refresh_label()
+            root.after(1000, tick)
+
+            bf = tk.Frame(outer, bg="#1e1e2e")
+            bf.pack()
+            tk.Button(
+                bf, text="✓  Keep Settings", width=16,
+                bg="#89b4fa", fg="#1e1e2e", relief="flat",
+                activebackground="#74c7ec", cursor="hand2",
+                command=do_keep,
+            ).pack(side="left", padx=6)
+            tk.Button(
+                bf, text="↩  Revert", width=12,
+                bg="#45475a", fg="#cdd6f4", relief="flat",
+                activebackground="#585b70", cursor="hand2",
+                command=do_revert,
+            ).pack(side="left", padx=6)
+
+            root.protocol("WM_DELETE_WINDOW", do_revert)
+            root.update_idletasks()
+            w = root.winfo_reqwidth()
+            h = root.winfo_reqheight()
+            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+            root.geometry(f"+{(sw - w) // 2}+{(sh - h) // 2}")
+            root.mainloop()
+
+            if kept[0]:
+                on_keep()
+            else:
+                on_revert()
+        finally:
+            _dialog_lock.release()
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# Profile helpers                                                             #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+def _profile_summary(profile):
+    """One-line summary of a profile's settings."""
+    if not profile:
+        return None
+    monitors = profile.get("monitors", {})
+    if not monitors:
+        return None
+    parts = []
+    for dev, s in monitors.items():
+        parts.append(f"{s['width']}×{s['height']} @{s['freq']}Hz · {s['scale']}%")
+    return "  |  ".join(parts)
+
+
+def _profile_matches_current(profile):
+    """True when every monitor in the profile matches current settings."""
+    if not profile:
+        return False
+    for dev, s in profile.get("monitors", {}).items():
+        w, h, freq = get_current_resolution(dev)
+        scale, _   = get_dpi_scale(dev)
+        if (w, h, freq, scale) != (s["width"], s["height"], s["freq"], s["scale"]):
+            return False
+    return True
+
+
+def _apply_profile(profile):
+    for dev, s in profile.get("monitors", {}).items():
+        apply_resolution(dev, s["width"], s["height"], s["freq"])
+        set_dpi_scale(dev, s["scale"])
+
+
+def _clear_profiles():
+    global _unsaved_change
+    try:
+        import shutil
+        shutil.rmtree(CONFIG_DIR, ignore_errors=True)
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+    except Exception:
+        pass
+    _unsaved_change = False
+
+
+def _save_current_to_slot(slot):
+    global _unsaved_change
+    profs = _load_profiles()
+    snap  = {}
+    for dev in get_monitors():
+        w, h, freq = get_current_resolution(dev)
+        scale, _   = get_dpi_scale(dev)
+        snap[dev]  = {"width": w, "height": h, "freq": freq, "scale": scale}
+    profs[slot] = {"monitors": snap}
+    _save_profiles(profs)
+    _unsaved_change = False
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# State helpers                                                               #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+# Snapshot of last-known state; updated after our own changes and on menu open
+_last_known_state: dict = {}
+_last_known_lock = threading.Lock()
+
+
+def _current_state_summary():
+    """Short string describing current resolution+scale for all monitors."""
+    parts = []
+    for dev in get_monitors():
+        w, h, freq = get_current_resolution(dev)
+        scale, _   = get_dpi_scale(dev)
+        parts.append(f"{w}×{h} @{freq}Hz · {scale}%")
+    return "  |  ".join(parts)
+
+
+def _capture_state():
+    state = {}
+    for dev in get_monitors():
+        w, h, freq = get_current_resolution(dev)
+        scale, _   = get_dpi_scale(dev)
+        state[dev] = (w, h, freq, scale)
+    return state
+
+
+def _check_external_change(icon):
+    """Call on every menu open. If Windows Settings changed something, mark unsaved."""
+    global _unsaved_change, _last_known_state
+    current = _capture_state()
+    with _last_known_lock:
+        changed = _last_known_state and current != _last_known_state
+        _last_known_state = current
+    if changed:
+        _unsaved_change = True
+    try:
+        icon.title = f"Monitor Switcher  ·  {_current_state_summary()}"
+    except Exception:
+        pass
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# Tray icon image                                                             #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+def make_icon():
+    size = 64
+    img  = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([4, 6, 60, 46], radius=4, fill=(30, 120, 220), outline=(255, 255, 255), width=2)
+    draw.rectangle([8, 10, 56, 42], fill=(10, 40, 100))
+    draw.rectangle([27, 46, 37, 54], fill=(200, 200, 200))
+    draw.rectangle([18, 54, 46, 58], fill=(200, 200, 200))
+    return img
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# Profiles popup (left-click)                                                 #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+def show_profiles_popup():
+    """Small floating window near the tray showing the 3 profiles."""
+    def _run():
+        profiles = _load_profiles()
+        root = tk.Tk()
+        root.title("Quick Profiles")
+        root.resizable(False, False)
+        root.attributes("-topmost", True)
+        root.configure(bg="#1e1e2e")
+
+        tk.Label(
+            root, text="Quick Profiles",
+            font=("Segoe UI", 10, "bold"), fg="#89b4fa", bg="#1e1e2e",
+        ).pack(padx=20, pady=(14, 6))
+
+        for i, prof in enumerate(profiles):
+            summary = _profile_summary(prof)
+            active  = _profile_matches_current(prof)
+            if summary:
+                label = f"{'✓  ' if active else '     '}Profile {i + 1}\n      {summary}"
+                state = "normal"
+                bg    = "#313244"
+            else:
+                label = f"      Profile {i + 1}  (empty)"
+                state = "disabled"
+                bg    = "#181825"
+
+            def make_apply(p=prof):
+                def apply():
+                    root.destroy()
+                    if p is None:
+                        return
+                    snap = capture_snapshot()
+                    _apply_profile(p)
+                    show_revert_dialog(
+                        on_keep=lambda: None,
+                        on_revert=lambda s=snap: restore_snapshot(s),
+                    )
+                return apply
+
+            tk.Button(
+                root, text=label, command=make_apply(),
+                bg=bg, fg="#cdd6f4", relief="flat", anchor="w",
+                justify="left", padx=12, pady=5,
+                activebackground="#45475a", cursor="hand2",
+                state=state,
+            ).pack(fill="x", padx=12, pady=2)
+
+        tk.Button(
+            root, text="Close", command=root.destroy,
+            bg="#45475a", fg="#cdd6f4", relief="flat",
+            activebackground="#585b70", cursor="hand2",
+        ).pack(padx=12, pady=(8, 12), fill="x")
+
+        root.bind("<Escape>", lambda e: root.destroy())
+        root.protocol("WM_DELETE_WINDOW", root.destroy)
+
+        root.update_idletasks()
+        w  = root.winfo_reqwidth()
+        h  = root.winfo_reqheight()
+        sw = root.winfo_screenwidth()
+        sh = root.winfo_screenheight()
+        # Place just above the taskbar in the bottom-right corner
+        root.geometry(f"+{sw - w - 20}+{sh - h - 60}")
+        root.mainloop()
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# Dynamic menu builder                                                        #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+
+def _build_profiles_menu(icon):
+    """Left-click menu: only non-empty profiles + current state header."""
+    try:
+        _check_external_change(icon)
+        profiles = _load_profiles()
+        monitors = get_monitors()
+        multi    = len(monitors) > 1
+        items    = []
+
+        # Current settings header
+        for idx, dev in enumerate(monitors):
+            try:
+                w, h, freq = get_current_resolution(dev)
+                scale, _   = get_dpi_scale(dev)
+                label = f"Display {idx+1}: {w}×{h}  {freq}Hz  ·  {scale}%" if multi else f"{w}×{h}  {freq}Hz  ·  {scale}%"
+            except Exception:
+                label = f"Display {idx+1}: (error reading settings)" if multi else "(error reading settings)"
+            items.append(pystray.MenuItem(f"  {label}", lambda icon, item: None, enabled=False))
+        items.append(pystray.Menu.SEPARATOR)
+
+        filled = [(i, p) for i, p in enumerate(profiles) if p is not None]
+        if filled:
+            for i, prof in filled:
+                active  = _profile_matches_current(prof)
+                summary = _profile_summary(prof)
+                caption = f"{'✓' if active else ' '} Profile {i + 1}:  {summary}"
+
+                def make_apply(p=prof):
+                    def action(icon, item):
+                        snap = capture_snapshot()
+                        _apply_profile(p)
+                        show_revert_dialog(on_keep=lambda: None, on_revert=lambda s=snap: restore_snapshot(s))
+                    return action
+                items.append(pystray.MenuItem(caption, make_apply()))
+        else:
+            items.append(pystray.MenuItem("  (no profiles saved)", lambda icon, item: None, enabled=False))
+
+        return pystray.Menu(*items)
+    except Exception:
+        # Fallback menu if building fails
+        return pystray.Menu(
+            pystray.MenuItem("(menu error)", lambda icon, item: None, enabled=False),
+            pystray.MenuItem("Quit", lambda icon, item: icon.stop()),
+        )
+
+
+def _build_full_menu(icon):
+    global _unsaved_change
+    try:
+        _check_external_change(icon)
+        profiles = _load_profiles()
+        monitors = get_monitors()
+        multi    = len(monitors) > 1
+        items    = []
+
+        # ── Current settings header ──────────────────────────────────────────── #
+        cur_parts = []
+        for idx, dev in enumerate(monitors):
+            try:
+                w, h, freq = get_current_resolution(dev)
+                scale, _   = get_dpi_scale(dev)
+                label = f"Display {idx+1}: {w}×{h}  {freq}Hz  ·  {scale}%" if multi else f"{w}×{h}  {freq}Hz  ·  {scale}%"
+            except Exception:
+                label = f"Display {idx+1}: (error reading settings)" if multi else "(error reading settings)"
+            cur_parts.append(label)
+        for part in cur_parts:
+            items.append(pystray.MenuItem(f"  {part}", lambda icon, item: None, enabled=False))
+        items.append(pystray.Menu.SEPARATOR)
+
+        # ── Saved profiles (at top) ─────────────────────────────────────────── #
+        for i, prof in enumerate(profiles):
+            summary = _profile_summary(prof)
+            active  = _profile_matches_current(prof)
+            caption = (
+                f"{'✓' if active else ' '} Profile {i + 1}:  {summary}"
+                if summary else
+                f"  Profile {i + 1}  (empty)"
+            )
+
+            def make_apply_profile(p=prof):
+                def action(icon, item):
+                    if p is None:
+                        return
+                    snap = capture_snapshot()
+                    _apply_profile(p)
+                    show_revert_dialog(
+                        on_keep=lambda: None,
+                        on_revert=lambda s=snap: restore_snapshot(s),
+                    )
+                return action
+
+            items.append(pystray.MenuItem(caption, make_apply_profile(), enabled=(prof is not None)))
+
+        items.append(pystray.Menu.SEPARATOR)
+
+        # ── Save to profile ─────────────────────────────────────────────────── #
+        if _unsaved_change:
+            items.append(pystray.MenuItem(
+                "  💾 Unsaved changes — save a profile below",
+                lambda icon, item: None,
+                enabled=False,
+            ))
+
+        save_sub = []
+        for i in range(PROFILE_COUNT):
+            def make_save(slot=i):
+                def action(icon, item):
+                    _save_current_to_slot(slot)
+                return action
+            save_sub.append(pystray.MenuItem(f"Save as Profile {i + 1}", make_save()))
+
+        items.append(pystray.MenuItem("Save to Profile  💾", pystray.Menu(*save_sub)))
+        items.append(pystray.Menu.SEPARATOR)
+
+        # ── Resolution + Scale — flat, one row per display ───────────────────── #
+        for idx, dev in enumerate(monitors):
+            try:
+                cur_res             = get_current_resolution(dev)
+                cur_scale, avail_sc = get_dpi_scale(dev)
+                all_modes           = enumerate_resolutions(dev, preferred_only=True)
+                suffix              = f" — Display {idx + 1}" if multi else ""
+
+                # Resolution submenu
+                res_items = []
+                for w, h, freq in all_modes:
+                    is_cur  = (w, h, freq) == cur_res
+                    caption = f"{'✓' if is_cur else ' '} {w}×{h}  {freq} Hz"
+
+                    def make_res(device=dev, rw=w, rh=h, rf=freq):
+                        def action(icon, item):
+                            try:
+                                if (rw, rh, rf) == get_current_resolution(device):
+                                    return
+                                snap = capture_snapshot()
+                                apply_resolution(device, rw, rh, rf)
+                                def on_keep():
+                                    global _unsaved_change
+                                    _unsaved_change = True
+                                    with _last_known_lock:
+                                        _last_known_state.update(_capture_state())
+                                    try:
+                                        icon.title = f"Monitor Switcher  ·  {_current_state_summary()}"
+                                    except Exception:
+                                        pass
+                                show_revert_dialog(on_keep=on_keep, on_revert=lambda s=snap: restore_snapshot(s))
+                            except Exception:
+                                # Silently fail if resolution change fails
+                                pass
+                        return action
+                    res_items.append(pystray.MenuItem(caption, make_res()))
+
+                # Scale submenu
+                scale_options = avail_sc if len(avail_sc) > 1 else [100, 125, 150, 175, 200]
+                scale_items   = []
+                for pct in scale_options:
+                    is_cur  = pct == cur_scale
+                    caption = f"{'✓' if is_cur else ' '} {pct} %"
+
+                    def make_scale(device=dev, scale=pct):
+                        def action(icon, item):
+                            try:
+                                if scale == get_dpi_scale(device)[0]:
+                                    return
+                                snap = capture_snapshot()
+                                set_dpi_scale(device, scale)
+                                def on_keep():
+                                    global _unsaved_change
+                                    _unsaved_change = True
+                                    with _last_known_lock:
+                                        _last_known_state.update(_capture_state())
+                                    try:
+                                        icon.title = f"Monitor Switcher  ·  {_current_state_summary()}"
+                                    except Exception:
+                                        pass
+                                show_revert_dialog(on_keep=on_keep, on_revert=lambda s=snap: restore_snapshot(s))
+                            except Exception:
+                                # Silently fail if scale change fails
+                                pass
+                        return action
+                    scale_items.append(pystray.MenuItem(caption, make_scale()))
+
+                items.append(pystray.MenuItem(f"Resolution{suffix}", pystray.Menu(*res_items)))
+                items.append(pystray.MenuItem(f"Scale{suffix}",      pystray.Menu(*scale_items)))
+            except Exception:
+                # Skip this display if there's an error reading its settings
+                pass
+
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem(f"  Version {APP_VERSION}", lambda icon, item: None, enabled=False))
+        items.append(pystray.MenuItem("Clear Saved Profiles", lambda icon, item: _clear_profiles()))
+        items.append(pystray.MenuItem("Quit", lambda icon, item: icon.stop()))
+        return pystray.Menu(*items)
+    except Exception:
+        # Fallback menu if building fails
+        return pystray.Menu(
+            pystray.MenuItem("(menu error)", lambda icon, item: None, enabled=False),
+            pystray.MenuItem("Quit", lambda icon, item: icon.stop()),
+        )
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# Entry point                                                                 #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+def main():
+    # Declare per-monitor DPI awareness so Windows doesn't kill or virtualize
+    # this process when the user changes the display scale.
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            pass
+
+    # Subclass the Windows backend to intercept WM_LBUTTONUP (single left-click).
+    # pystray's default=True only fires on double-click on Windows.
+    try:
+        import pystray._win32 as _win32_backend
+        class _TrayIcon(_win32_backend.Icon):
+            WM_LBUTTONUP = 0x0202
+            WM_RBUTTONUP = 0x0205
+            def _on_notify(self, wparam, lparam):
+                try:
+                    if lparam == self.WM_LBUTTONUP:
+                        # Swap to profiles-only menu, show it (TrackPopupMenuEx is
+                        # synchronous so it blocks until dismissed), then restore.
+                        orig_menu = self.menu
+                        self.menu = pystray.Menu(lambda: _build_profiles_menu(self))
+                        self._update_menu()
+                        super()._on_notify(wparam, self.WM_RBUTTONUP)
+                        self.menu = orig_menu
+                        self._update_menu()
+                    else:
+                        super()._on_notify(wparam, lparam)
+                except Exception:
+                    pass
+    except Exception:
+        _TrayIcon = pystray.Icon
+
+    # Restart loop removed — let crashes surface naturally.
+    icon = _TrayIcon(
+        "MonitorSwitcher",
+        make_icon(),
+        f"Monitor Switcher  ·  {_current_state_summary()}",
+    )
+    icon.menu = pystray.Menu(lambda: _build_full_menu(icon))
+    icon.run()
+
+
+if __name__ == "__main__":
+    main()
+
+
+if __name__ == "__main__":
+    main()
