@@ -31,16 +31,17 @@ DISP_CHANGE_RESTART    = 1
 QDC_ONLY_ACTIVE_PATHS  = 0x00000002
 ERROR_SUCCESS          = 0
 
-# Undocumented DisplayConfig DPI device-info types (work on Win10/11 without admin)
+# Undocumented DisplayConfig DPI device-info types.
+# These use negative enum values in Windows headers.
 DCIT_GET_SOURCE_NAME = 1
-DCIT_GET_DPI_SCALE   = 15
-DCIT_SET_DPI_SCALE   = 16
+DCIT_GET_DPI_SCALE   = ctypes.c_uint32(-3).value
+DCIT_SET_DPI_SCALE   = ctypes.c_uint32(-4).value
 
 # Index 0 → 100 %, index 1 → 125 %, …
 DPI_PERCENTS   = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500]
 PROFILE_COUNT  = 3
 REVERT_SECS    = 15
-APP_VERSION    = "0.02"
+APP_VERSION    = "0.04"
 
 # ═══════════════════════════════════════════════════════════════════════════ #
 # Config / profiles                                                           #
@@ -231,7 +232,8 @@ def get_current_resolution(device_name):
 
 def enumerate_resolutions(device_name, preferred_only=True):
     """Sorted list of (width, height, freq) — 32-bit colour modes only.
-    When preferred_only=True, drops legacy sizes (< 1280 wide) like Windows Settings does."""
+    When preferred_only=True, drops legacy sizes (< 1280 wide) and keeps one
+    preferred refresh rate per resolution (highest Hz) like Windows Settings."""
     modes, i = set(), 0
     dm = DEVMODE()
     dm.dmSize = ctypes.sizeof(dm)
@@ -241,7 +243,15 @@ def enumerate_resolutions(device_name, preferred_only=True):
         i += 1
     result = sorted(modes, key=lambda m: (-m[0], -m[1], -m[2]))
     if preferred_only:
-        result = [m for m in result if m[0] >= 1280]
+        preferred = {}
+        for w, h, freq in result:
+            if w < 1280:
+                continue
+            key = (w, h)
+            best = preferred.get(key)
+            if best is None or freq > best[2]:
+                preferred[key] = (w, h, freq)
+        result = sorted(preferred.values(), key=lambda m: (-m[0], -m[1], -m[2]))
     return result
 
 
@@ -338,11 +348,14 @@ def get_dpi_scale(device_name, retry_on_miss=True):
         if windll.user32.DisplayConfigGetDeviceInfo(ctypes.byref(req.header)) != ERROR_SUCCESS:
             return 100, [100]
 
-        lo  = max(0, req.minScaleRel)
-        hi  = min(len(DPI_PERCENTS) - 1, req.maxScaleRel)
-        cur = max(0, min(len(DPI_PERCENTS) - 1, req.curScaleRel))
-        available = [DPI_PERCENTS[i] for i in range(lo, hi + 1)]
-        return DPI_PERCENTS[cur], (available if available else [100])
+        # DisplayConfig DPI values are relative to the monitor's recommended scale.
+        rec_idx = -req.minScaleRel
+        lo_idx  = max(0, rec_idx + req.minScaleRel)
+        hi_idx  = min(len(DPI_PERCENTS) - 1, rec_idx + req.maxScaleRel)
+        cur_idx = max(lo_idx, min(hi_idx, rec_idx + req.curScaleRel))
+
+        available = [DPI_PERCENTS[i] for i in range(lo_idx, hi_idx + 1)]
+        return DPI_PERCENTS[cur_idx], (available if available else [100])
     except Exception:
         return 100, [100]
 
@@ -354,14 +367,41 @@ def set_dpi_scale(device_name, scale_pct):
         return False
 
     adapter_id, source_id = sources[device_name]
-    scale_idx = DPI_PERCENTS.index(scale_pct)
+    get_req = DCINFO_DPI_GET()
+    get_req.header.type      = DCIT_GET_DPI_SCALE
+    get_req.header.size      = ctypes.sizeof(get_req)
+    get_req.header.adapterId = adapter_id
+    get_req.header.id        = source_id
+    if windll.user32.DisplayConfigGetDeviceInfo(ctypes.byref(get_req.header)) != ERROR_SUCCESS:
+        return False
+
+    rec_idx   = -get_req.minScaleRel
+    target_idx = DPI_PERCENTS.index(scale_pct)
+    scale_rel  = target_idx - rec_idx
+    if scale_rel < get_req.minScaleRel or scale_rel > get_req.maxScaleRel:
+        return False
+
     req = DCINFO_DPI_SET()
     req.header.type      = DCIT_SET_DPI_SCALE
     req.header.size      = ctypes.sizeof(req)
     req.header.adapterId = adapter_id
     req.header.id        = source_id
-    req.scaleRel         = scale_idx
+    req.scaleRel         = scale_rel
     return windll.user32.DisplayConfigSetDeviceInfo(ctypes.byref(req.header)) == ERROR_SUCCESS
+
+
+def _is_dpi_scale_supported(device_name):
+    """True if DisplayConfig DPI read API works for this display."""
+    sources = _get_display_sources(refresh=True)
+    if device_name not in sources:
+        return False
+    adapter_id, source_id = sources[device_name]
+    req = DCINFO_DPI_GET()
+    req.header.type      = DCIT_GET_DPI_SCALE
+    req.header.size      = ctypes.sizeof(req)
+    req.header.adapterId = adapter_id
+    req.header.id        = source_id
+    return windll.user32.DisplayConfigGetDeviceInfo(ctypes.byref(req.header)) == ERROR_SUCCESS
 
 
 # ═══════════════════════════════════════════════════════════════════════════ #
@@ -522,6 +562,75 @@ def _clear_profiles():
     except Exception:
         pass
     _unsaved_change = False
+
+
+def _confirm_clear_profiles():
+    """Return True only when user confirms profile deletion."""
+    result = {"keep": False}
+    done = threading.Event()
+
+    def _run():
+        try:
+            root = tk.Tk()
+            root.title("Monitor Switcher")
+            root.resizable(False, False)
+            root.attributes("-topmost", True)
+            root.configure(bg="#1e1e2e")
+
+            outer = tk.Frame(root, bg="#1e1e2e", padx=20, pady=16)
+            outer.pack()
+
+            tk.Label(
+                outer,
+                text="Delete all saved profiles?\nThis cannot be undone.",
+                font=("Segoe UI", 10),
+                fg="#cdd6f4",
+                bg="#1e1e2e",
+                justify="center",
+            ).pack(pady=(0, 12))
+
+            def close_with(value):
+                result["keep"] = value
+                root.destroy()
+
+            btn_row = tk.Frame(outer, bg="#1e1e2e")
+            btn_row.pack()
+            tk.Button(
+                btn_row,
+                text="Delete",
+                width=12,
+                bg="#f38ba8",
+                fg="#1e1e2e",
+                relief="flat",
+                activebackground="#eba0ac",
+                cursor="hand2",
+                command=lambda: close_with(True),
+            ).pack(side="left", padx=6)
+            tk.Button(
+                btn_row,
+                text="Cancel",
+                width=12,
+                bg="#45475a",
+                fg="#cdd6f4",
+                relief="flat",
+                activebackground="#585b70",
+                cursor="hand2",
+                command=lambda: close_with(False),
+            ).pack(side="left", padx=6)
+
+            root.protocol("WM_DELETE_WINDOW", lambda: close_with(False))
+            root.update_idletasks()
+            w = root.winfo_reqwidth()
+            h = root.winfo_reqheight()
+            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+            root.geometry(f"+{(sw - w) // 2}+{(sh - h) // 2}")
+            root.mainloop()
+        finally:
+            done.set()
+
+    threading.Thread(target=_run, daemon=True).start()
+    done.wait()
+    return result["keep"]
 
 
 def _save_current_to_slot(slot):
@@ -825,7 +934,8 @@ def _build_full_menu(icon):
                     res_items.append(pystray.MenuItem(caption, make_res()))
 
                 # Scale submenu
-                scale_options = avail_sc if len(avail_sc) > 1 else [100, 125, 150, 175, 200]
+                scale_supported = _is_dpi_scale_supported(dev)
+                scale_options = avail_sc if scale_supported else [cur_scale]
                 scale_items   = []
                 for pct in scale_options:
                     is_cur  = pct == cur_scale
@@ -837,7 +947,8 @@ def _build_full_menu(icon):
                                 if scale == get_dpi_scale(device)[0]:
                                     return
                                 snap = capture_snapshot()
-                                set_dpi_scale(device, scale)
+                                if not set_dpi_scale(device, scale):
+                                    return
                                 def on_keep():
                                     global _unsaved_change
                                     _unsaved_change = True
@@ -854,6 +965,9 @@ def _build_full_menu(icon):
                         return action
                     scale_items.append(pystray.MenuItem(caption, make_scale()))
 
+                if not scale_supported:
+                    scale_items = [pystray.MenuItem("  (scale control unsupported on this display)", lambda icon, item: None, enabled=False)]
+
                 items.append(pystray.MenuItem(f"Resolution{suffix}", pystray.Menu(*res_items)))
                 items.append(pystray.MenuItem(f"Scale{suffix}",      pystray.Menu(*scale_items)))
             except Exception:
@@ -861,8 +975,19 @@ def _build_full_menu(icon):
                 pass
 
         items.append(pystray.Menu.SEPARATOR)
-        items.append(pystray.MenuItem(f"  Version {APP_VERSION}", lambda icon, item: None, enabled=False))
-        items.append(pystray.MenuItem("Clear Saved Profiles", lambda icon, item: _clear_profiles()))
+
+        def make_clear_action():
+            def action(icon, item):
+                if _confirm_clear_profiles():
+                    _clear_profiles()
+            return action
+
+        more_sub = [
+            pystray.MenuItem(f"Version {APP_VERSION}", lambda icon, item: None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Clear Saved Profiles...", make_clear_action()),
+        ]
+        items.append(pystray.MenuItem("More...", pystray.Menu(*more_sub)))
         items.append(pystray.MenuItem("Quit", lambda icon, item: icon.stop()))
         return pystray.Menu(*items)
     except Exception:
@@ -878,6 +1003,15 @@ def _build_full_menu(icon):
 # ═══════════════════════════════════════════════════════════════════════════ #
 
 def main():
+    # Single-instance guard: prevent duplicate tray icons/processes.
+    mutex_name = "Local\\MonitorSwitcherSingleInstance"
+    kernel32 = ctypes.windll.kernel32
+    mutex = kernel32.CreateMutexW(None, False, mutex_name)
+    if not mutex:
+        return
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        return
+
     # Declare per-monitor DPI awareness so Windows doesn't kill or virtualize
     # this process when the user changes the display scale.
     try:
@@ -921,10 +1055,6 @@ def main():
     )
     icon.menu = pystray.Menu(lambda: _build_full_menu(icon))
     icon.run()
-
-
-if __name__ == "__main__":
-    main()
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Monitor Switcher
 
-A lightweight Windows system tray app to instantly switch monitor resolution, refresh rate, and DPI scale — no more digging through Settings → Display.
+A lightweight Windows system tray app to instantly switch monitor resolution, refresh rate, and DPI scale — no more digging through Settings → Display → Resolution / Scale.
 
 ## Features
 
@@ -40,7 +40,8 @@ Save to Profile 💾  ▶  Save as Profile 1 / 2 / 3
 Resolution        ▶  ✓ 1920×1080  60 Hz …
 Scale             ▶  ✓ 125% …
 ─────────────────────────────
-  Version 0.01
+More...           ▶  Version 0.04
+                     Clear Saved Profiles...
 Quit
 ```
 *(On multi-monitor setups, Resolution and Scale entries show "— Display 1", "— Display 2", etc.)*
@@ -96,6 +97,9 @@ pip install pyinstaller
 python -m PyInstaller --onefile --windowed --name MonitorSwitcher monitor_switcher.py
 ```
 
+Note: close `MonitorSwitcher.exe` before building. If it is running, Windows may lock
+`dist\MonitorSwitcher.exe` and PyInstaller can fail with `PermissionError: [WinError 5] Access is denied`.
+
 Output: `dist\MonitorSwitcher.exe` (~16 MB, no Python install needed on target machine).
 
 ## Auto-start with Windows
@@ -118,7 +122,7 @@ win-monitor-switcher\
 ## Uninstalling / Removing App Data
 
 ### From within the app
-Right-click the tray icon → **Clear Saved Profiles** — this deletes `%APPDATA%\MonitorSwitcher\profiles.json` and resets all 3 profile slots to empty.
+Right-click the tray icon → **More...** → **Clear Saved Profiles...** → confirm **Delete**. This deletes `%APPDATA%\MonitorSwitcher\profiles.json` and resets all 3 profile slots to empty.
 
 ### Full manual removal
 1. Delete `MonitorSwitcher.exe` (wherever you placed it)
