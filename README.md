@@ -8,7 +8,7 @@ A lightweight Windows system tray app to instantly switch monitor resolution, re
 - **Right-click** tray icon → full menu
 - **Resolution** — all preferred modes (≥ 1280px wide) per display
 - **DPI Scale** — 100% to 200%+ per display
-- **3 saved profiles** — snapshot all displays at once, restore with one click
+- **3 saved profiles** — monitor-aware snapshots (`monitor | resolution | zoom`) so settings apply to matching connected monitors
 - **15-second countdown revert** — every change gives you a chance to roll back; auto-reverts if you don't confirm (safe against incompatible resolutions)
 - **Detects external changes** — if you change settings via Windows Settings, the app picks it up when you next open the menu and marks settings as unsaved
 - **Live tooltip** — hover the tray icon to see current resolution/scale
@@ -40,11 +40,14 @@ Save to Profile 💾  ▶  Save as Profile 1 / 2 / 3
 Resolution        ▶  ✓ 1920×1080  60 Hz …
 Scale             ▶  ✓ 125% …
 ─────────────────────────────
-More...           ▶  Version 0.04
+System - Display  (opens Windows Display settings)
+System - Display Mode ▶  Show only on 1 [Lenovo] / Duplicate / Extend / Show only on 2 [Dell]
+─────────────────────────────
+More...           ▶  Version 0.16
                      Clear Saved Profiles...
 Quit
 ```
-*(On multi-monitor setups, Resolution and Scale entries show "— Display 1", "— Display 2", etc.)*
+*(On multi-monitor setups, Resolution and Scale entries show "— Display 1", "— Display 2", etc. The System - Display Mode submenu is shown whenever two display devices are available, even if Windows is currently set to PC screen only or Show only on 2. The Show only on 1/2 entries use Advanced Display metadata when available, with fallback detection.)*
 
 ## Revert Dialog
 
@@ -63,7 +66,9 @@ Click **Keep Settings** to confirm, **Revert** (or just wait) to undo.
 
 ## Profiles
 
-Profiles are stored in `%APPDATA%\MonitorSwitcher\profiles.json`. Each profile captures **resolution, refresh rate, and DPI scale** for every active display at the time of saving.
+Profiles are stored in `%APPDATA%\MonitorSwitcher\profiles.json`. Each profile captures **monitor identity + resolution + refresh rate + DPI scale** for every active display at save time.
+
+When applying a profile, the app matches each saved row to the currently connected monitor and applies only matching monitors.
 
 To save: right-click → **Save to Profile 💾** → pick a slot.  
 To apply: left-click or right-click → pick a profile.
@@ -107,6 +112,9 @@ Output: `dist\MonitorSwitcher.exe` (~16 MB, no Python install needed on target m
 1. Press **Win + R**, type `shell:startup`, press Enter
 2. Drop a shortcut to `MonitorSwitcher.exe` into that folder
 
+Note:
+- This starts the app automatically each time you sign in to Windows (boot/login).
+
 ## Project Structure
 
 ```
@@ -118,6 +126,10 @@ win-monitor-switcher\
 │   └── MonitorSwitcher.exe   # distributable binary
 └── README.md
 ```
+
+## Contributor Notes
+
+For implementation details, Windows API caveats, and release validation checklists, see [SKILLS.md](SKILLS.md).
 
 ## Uninstalling / Removing App Data
 

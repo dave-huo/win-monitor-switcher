@@ -14,6 +14,7 @@ import ctypes.wintypes as wintypes
 from ctypes import windll
 import json
 import os
+import re
 import threading
 import tkinter as tk
 
@@ -29,11 +30,17 @@ CDS_UPDATEREGISTRY     = 0x01
 DISP_CHANGE_SUCCESSFUL = 0
 DISP_CHANGE_RESTART    = 1
 QDC_ONLY_ACTIVE_PATHS  = 0x00000002
+QDC_ALL_PATHS          = 0x00000001
 ERROR_SUCCESS          = 0
+DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL = 0x80000000
+DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS = 6
+DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED = 10
+DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED = 12
 
 # Undocumented DisplayConfig DPI device-info types.
 # These use negative enum values in Windows headers.
 DCIT_GET_SOURCE_NAME = 1
+DCIT_GET_TARGET_NAME = 2
 DCIT_GET_DPI_SCALE   = ctypes.c_uint32(-3).value
 DCIT_SET_DPI_SCALE   = ctypes.c_uint32(-4).value
 
@@ -41,7 +48,7 @@ DCIT_SET_DPI_SCALE   = ctypes.c_uint32(-4).value
 DPI_PERCENTS   = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500]
 PROFILE_COUNT  = 3
 REVERT_SECS    = 15
-APP_VERSION    = "0.04"
+APP_VERSION    = "0.16"
 
 # ═══════════════════════════════════════════════════════════════════════════ #
 # Config / profiles                                                           #
@@ -54,6 +61,27 @@ os.makedirs(CONFIG_DIR, exist_ok=True)
 
 # True after the user confirms a change and has not yet saved it to a profile
 _unsaved_change = False
+
+
+def open_windows_display_settings():
+    """Open Windows System > Display settings."""
+    try:
+        os.startfile("ms-settings:display")
+        return True
+    except Exception:
+        try:
+            return windll.shell32.ShellExecuteW(None, "open", "ms-settings:display", None, None, 1) > 32
+        except Exception:
+            return False
+
+
+def open_windows_display_switch(mode):
+    """Open a Windows display switch mode via DisplaySwitch.exe."""
+    display_switch = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32", "DisplaySwitch.exe")
+    try:
+        return windll.shell32.ShellExecuteW(None, "open", display_switch, mode, None, 1) > 32
+    except Exception:
+        return False
 
 
 def _load_profiles():
@@ -143,6 +171,19 @@ class DCINFO_SOURCE_NAME(ctypes.Structure):
     ]
 
 
+class DCINFO_TARGET_NAME(ctypes.Structure):
+    _fields_ = [
+        ("header",                    DCINFO_HEADER),
+        ("flags",                     wintypes.DWORD),
+        ("outputTechnology",          wintypes.DWORD),
+        ("edidManufactureId",         wintypes.WORD),
+        ("edidProductCodeId",         wintypes.WORD),
+        ("connectorInstance",         wintypes.DWORD),
+        ("monitorFriendlyDeviceName", ctypes.c_wchar * 64),
+        ("monitorDevicePath",         ctypes.c_wchar * 128),
+    ]
+
+
 class DCINFO_DPI_GET(ctypes.Structure):
     _fields_ = [
         ("header",      DCINFO_HEADER),
@@ -202,20 +243,175 @@ class DC_MODE_INFO(ctypes.Structure):
 # ═══════════════════════════════════════════════════════════════════════════ #
 
 DISPLAY_DEVICE_ACTIVE = 0x00000001
+DISPLAY_DEVICE_MIRRORING_DRIVER = 0x00000008
 
 
-def get_monitors():
-    """Return list of active GDI device names (e.g. '\\\\.\\DISPLAY1')."""
+def get_display_devices(active_only=True):
+    """Return GDI display device names, optionally including inactive devices."""
     monitors, i = [], 0
     while True:
         dd = DISPLAY_DEVICE()
         dd.cb = ctypes.sizeof(dd)
         if not windll.user32.EnumDisplayDevicesW(None, i, ctypes.byref(dd), 0):
             break
-        if dd.StateFlags & DISPLAY_DEVICE_ACTIVE:
+        if dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER:
+            i += 1
+            continue
+        if not active_only or (dd.StateFlags & DISPLAY_DEVICE_ACTIVE):
             monitors.append(dd.DeviceName)
         i += 1
     return monitors
+
+
+def get_monitor_display_name(device_name):
+    """Return a friendly monitor name for a GDI display device."""
+    index = 0
+    while True:
+        dd = DISPLAY_DEVICE()
+        dd.cb = ctypes.sizeof(dd)
+        if not windll.user32.EnumDisplayDevicesW(device_name, index, ctypes.byref(dd), 0):
+            break
+        label = dd.DeviceString.strip()
+        if label:
+            return label
+        index += 1
+    return _monitor_label(device_name)
+
+
+_PNP_VENDOR_OVERRIDES = {
+    "AAC": "AcerView",
+    "ACI": "ASUS",
+    "AOC": "AOC",
+    "AUS": "ASUS",
+    "BNQ": "BenQ",
+    "BOE": "BOE",
+    "DEL": "Dell",
+    "GSM": "LG",
+    "HEI": "Hyundai",
+    "HPN": "HP",
+    "HWP": "HP",
+    "IVM": "Iiyama",
+    "LEN": "Lenovo",
+    "MEI": "Panasonic",
+    "MSI": "MSI",
+    "PHL": "Philips",
+    "SAM": "Samsung",
+    "SEC": "Samsung",
+    "SNY": "Sony",
+    "VSC": "ViewSonic",
+}
+
+
+def get_monitor_vendor(device_name):
+    """Return concise monitor vendor, e.g. HP/ASUS/Samsung, if detectable."""
+    index = 0
+    while True:
+        dd = DISPLAY_DEVICE()
+        dd.cb = ctypes.sizeof(dd)
+        if not windll.user32.EnumDisplayDevicesW(device_name, index, ctypes.byref(dd), 0):
+            break
+
+        device_id = dd.DeviceID or ""
+        match = re.search(r"MONITOR\\([A-Z]{3})", device_id, flags=re.IGNORECASE)
+        if match:
+            code = match.group(1).upper()
+            return _PNP_VENDOR_OVERRIDES.get(code, code)
+
+        index += 1
+
+    return None
+
+
+def _decode_edid_manufacturer(code):
+    """Decode EDID manufacturer ID into a 3-letter PnP code."""
+    if not code:
+        return None
+    candidates = [code, ((code & 0xFF) << 8) | ((code >> 8) & 0xFF)]
+    for value in candidates:
+        chars = [
+            chr(((value >> 10) & 0x1F) + 64),
+            chr(((value >> 5) & 0x1F) + 64),
+            chr((value & 0x1F) + 64),
+        ]
+        decoded = "".join(chars)
+        if re.fullmatch(r"[A-Z]{3}", decoded):
+            return decoded
+    return None
+
+
+def _display_number_from_gdi_name(device_name):
+    match = re.search(r"DISPLAY(\d+)", device_name or "", flags=re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def get_advanced_display_map(active_only=True):
+    """Return {gdi_name: {display_num, vendor, friendly, output_tech}} from DisplayConfig."""
+    try:
+        query_flag = QDC_ONLY_ACTIVE_PATHS if active_only else QDC_ALL_PATHS
+        num_paths = wintypes.UINT(0)
+        num_modes = wintypes.UINT(0)
+        if windll.user32.GetDisplayConfigBufferSizes(
+            query_flag, ctypes.byref(num_paths), ctypes.byref(num_modes)
+        ) != ERROR_SUCCESS or num_paths.value == 0:
+            return {}
+
+        paths = (DC_PATH_INFO * num_paths.value)()
+        modes = (DC_MODE_INFO * num_modes.value)()
+        if windll.user32.QueryDisplayConfig(
+            query_flag,
+            ctypes.byref(num_paths), paths,
+            ctypes.byref(num_modes), modes,
+            None,
+        ) != ERROR_SUCCESS:
+            return {}
+
+        result = {}
+        for path in paths:
+            src = path.sourceInfo
+            src_req = DCINFO_SOURCE_NAME()
+            src_req.header.type      = DCIT_GET_SOURCE_NAME
+            src_req.header.size      = ctypes.sizeof(src_req)
+            src_req.header.adapterId = src.adapterId
+            src_req.header.id        = src.id
+            if windll.user32.DisplayConfigGetDeviceInfo(ctypes.byref(src_req.header)) != ERROR_SUCCESS:
+                continue
+
+            dev = src_req.viewGdiDeviceName
+            if not dev:
+                continue
+
+            tgt = path.targetInfo
+            tgt_req = DCINFO_TARGET_NAME()
+            tgt_req.header.type      = DCIT_GET_TARGET_NAME
+            tgt_req.header.size      = ctypes.sizeof(tgt_req)
+            tgt_req.header.adapterId = tgt.adapterId
+            tgt_req.header.id        = tgt.id
+            if windll.user32.DisplayConfigGetDeviceInfo(ctypes.byref(tgt_req.header)) != ERROR_SUCCESS:
+                continue
+
+            pnp_code = _decode_edid_manufacturer(tgt_req.edidManufactureId)
+            vendor = _PNP_VENDOR_OVERRIDES.get(pnp_code, pnp_code) if pnp_code else None
+            friendly = (tgt_req.monitorFriendlyDeviceName or "").strip() or None
+
+            entry = {
+                "display_num": _display_number_from_gdi_name(dev),
+                "vendor": vendor,
+                "friendly": friendly,
+                "output_tech": tgt_req.outputTechnology,
+                "target_available": bool(tgt.targetAvailable),
+            }
+
+            current = result.get(dev)
+            if current is None or (not current.get("target_available") and entry["target_available"]):
+                result[dev] = entry
+        return result
+    except Exception:
+        return {}
+
+
+def get_monitors():
+    """Return list of active GDI device names (e.g. '\\\\.\\DISPLAY1')."""
+    return get_display_devices(active_only=True)
 
 
 # ═══════════════════════════════════════════════════════════════════════════ #
@@ -324,6 +520,93 @@ def _get_display_sources(refresh=False):
     except Exception:
         # If anything fails, return empty dict to fall back to defaults
         return {}
+
+
+def _get_display_output_tech_map():
+    """Return {gdi_device_name: output_technology} for display paths."""
+    try:
+        num_paths = wintypes.UINT(0)
+        num_modes = wintypes.UINT(0)
+        if windll.user32.GetDisplayConfigBufferSizes(
+            QDC_ALL_PATHS, ctypes.byref(num_paths), ctypes.byref(num_modes)
+        ) != ERROR_SUCCESS or num_paths.value == 0:
+            return {}
+
+        paths = (DC_PATH_INFO * num_paths.value)()
+        modes = (DC_MODE_INFO * num_modes.value)()
+        if windll.user32.QueryDisplayConfig(
+            QDC_ALL_PATHS,
+            ctypes.byref(num_paths), paths,
+            ctypes.byref(num_modes), modes,
+            None,
+        ) != ERROR_SUCCESS:
+            return {}
+
+        tech_map = {}
+        for path in paths:
+            src = path.sourceInfo
+            req = DCINFO_SOURCE_NAME()
+            req.header.type      = DCIT_GET_SOURCE_NAME
+            req.header.size      = ctypes.sizeof(req)
+            req.header.adapterId = src.adapterId
+            req.header.id        = src.id
+            if windll.user32.DisplayConfigGetDeviceInfo(ctypes.byref(req.header)) != ERROR_SUCCESS:
+                continue
+            dev = req.viewGdiDeviceName
+            if not dev:
+                continue
+            # Keep first seen mapping to avoid churn if duplicate path variants exist.
+            if dev not in tech_map:
+                tech_map[dev] = path.targetInfo.outputTechnology
+        return tech_map
+    except Exception:
+        return {}
+
+
+def _pick_internal_external_displays(available_displays):
+    """Return (internal_dev, external_dev) for display switch labeling."""
+    if not available_displays:
+        return None, None
+    if len(available_displays) == 1:
+        return available_displays[0], available_displays[0]
+
+    tech_map = _get_display_output_tech_map()
+    internal_techs = {
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+    }
+
+    internal_candidates = [d for d in available_displays if tech_map.get(d) in internal_techs]
+    external_candidates = [d for d in available_displays if tech_map.get(d) not in internal_techs and tech_map.get(d) is not None]
+
+    internal = internal_candidates[0] if len(internal_candidates) == 1 else None
+    external = external_candidates[0] if len(external_candidates) == 1 else None
+
+    if internal is None or external is None:
+        def internal_score(dev):
+            score = 0
+            tech = tech_map.get(dev)
+            if tech in internal_techs:
+                score += 3
+            name = (get_monitor_display_name(dev) or "").lower()
+            if any(k in name for k in ("internal", "built-in", "laptop", "flexview", "wide viewing angle", "high density")):
+                score += 3
+            if any(k in name for k in ("typec", "usb-c", "hdmi", "displayport", "dp")):
+                score -= 1
+            return score
+
+        ordered = sorted(available_displays, key=lambda d: internal_score(d), reverse=True)
+        internal = ordered[0]
+        candidates = [d for d in available_displays if d != internal]
+        external = min(candidates, key=lambda d: internal_score(d)) if candidates else internal
+
+    if internal is None:
+        internal = available_displays[0]
+    if external is None or external == internal:
+        external = next((d for d in available_displays if d != internal), internal)
+    return internal, external
 
 
 def get_dpi_scale(device_name, retry_on_miss=True):
@@ -524,33 +807,155 @@ def show_revert_dialog(on_keep, on_revert, secs=REVERT_SECS):
 
 def _profile_summary(profile):
     """One-line summary of a profile's settings."""
-    if not profile:
-        return None
-    monitors = profile.get("monitors", {})
-    if not monitors:
+    entries = _iter_profile_entries(profile)
+    if not entries:
         return None
     parts = []
-    for dev, s in monitors.items():
-        parts.append(f"{s['width']}×{s['height']} @{s['freq']}Hz · {s['scale']}%")
+    for s in entries:
+        monitor = _monitor_label(s.get("monitor_name", "monitor"))
+        parts.append(f"{monitor} | {s['width']}×{s['height']} @{s['freq']}Hz | {s['scale']}%")
     return "  |  ".join(parts)
+
+
+def _monitor_label(device_name):
+    if not device_name:
+        return "monitor"
+    return device_name.replace("\\\\.\\", "")
+
+
+def _monitor_id_for_device(device_name):
+    """Stable-ish ID for active display source; falls back to GDI name."""
+    sources = _get_display_sources()
+    source = sources.get(device_name)
+    if not source:
+        return f"gdi:{device_name}"
+    adapter_id, source_id = source
+    return f"src:{adapter_id.HighPart}:{adapter_id.LowPart}:{source_id}"
+
+
+def _capture_profile_entries():
+    entries = []
+    for dev in get_monitors():
+        w, h, freq = get_current_resolution(dev)
+        scale, _   = get_dpi_scale(dev)
+        entries.append({
+            "monitor_id": _monitor_id_for_device(dev),
+            "monitor_name": dev,
+            "width": w,
+            "height": h,
+            "freq": freq,
+            "scale": scale,
+        })
+    return entries
+
+
+def _iter_profile_entries(profile):
+    """Return normalized profile entries for both new and legacy formats."""
+    if not profile:
+        return []
+
+    entries = profile.get("entries")
+    if isinstance(entries, list):
+        normalized = []
+        for s in entries:
+            if not isinstance(s, dict):
+                continue
+            try:
+                normalized.append({
+                    "monitor_id": s.get("monitor_id"),
+                    "monitor_name": s.get("monitor_name"),
+                    "width": int(s["width"]),
+                    "height": int(s["height"]),
+                    "freq": int(s["freq"]),
+                    "scale": int(s["scale"]),
+                })
+            except Exception:
+                continue
+        return normalized
+
+    # Legacy format: {"monitors": {"\\\\.\\DISPLAY1": {...}}}
+    legacy = profile.get("monitors", {})
+    normalized = []
+    for dev, s in legacy.items():
+        if not isinstance(s, dict):
+            continue
+        try:
+            normalized.append({
+                "monitor_id": None,
+                "monitor_name": dev,
+                "width": int(s["width"]),
+                "height": int(s["height"]),
+                "freq": int(s["freq"]),
+                "scale": int(s["scale"]),
+            })
+        except Exception:
+            continue
+    return normalized
+
+
+def _current_monitor_rows():
+    rows = []
+    for dev in get_monitors():
+        w, h, freq = get_current_resolution(dev)
+        scale, _   = get_dpi_scale(dev)
+        rows.append({
+            "monitor_id": _monitor_id_for_device(dev),
+            "monitor_name": dev,
+            "width": w,
+            "height": h,
+            "freq": freq,
+            "scale": scale,
+        })
+    return rows
+
+
+def _find_target_monitor(entry, current_by_id, current_by_name):
+    monitor_id = entry.get("monitor_id")
+    if monitor_id and monitor_id in current_by_id:
+        return current_by_id[monitor_id]
+    monitor_name = entry.get("monitor_name")
+    if monitor_name and monitor_name in current_by_name:
+        return current_by_name[monitor_name]
+    return None
 
 
 def _profile_matches_current(profile):
     """True when every monitor in the profile matches current settings."""
-    if not profile:
+    entries = _iter_profile_entries(profile)
+    if not entries:
         return False
-    for dev, s in profile.get("monitors", {}).items():
-        w, h, freq = get_current_resolution(dev)
-        scale, _   = get_dpi_scale(dev)
-        if (w, h, freq, scale) != (s["width"], s["height"], s["freq"], s["scale"]):
+
+    current_rows = _current_monitor_rows()
+    current_by_id = {row["monitor_id"]: row for row in current_rows}
+    current_by_name = {row["monitor_name"]: row for row in current_rows}
+
+    for entry in entries:
+        target = _find_target_monitor(entry, current_by_id, current_by_name)
+        if target is None:
+            return False
+        if (target["width"], target["height"], target["freq"], target["scale"]) != (
+            entry["width"], entry["height"], entry["freq"], entry["scale"],
+        ):
             return False
     return True
 
 
 def _apply_profile(profile):
-    for dev, s in profile.get("monitors", {}).items():
-        apply_resolution(dev, s["width"], s["height"], s["freq"])
-        set_dpi_scale(dev, s["scale"])
+    entries = _iter_profile_entries(profile)
+    if not entries:
+        return
+
+    current_rows = _current_monitor_rows()
+    current_by_id = {row["monitor_id"]: row for row in current_rows}
+    current_by_name = {row["monitor_name"]: row for row in current_rows}
+
+    for entry in entries:
+        target = _find_target_monitor(entry, current_by_id, current_by_name)
+        if target is None:
+            continue
+        dev = target["monitor_name"]
+        apply_resolution(dev, entry["width"], entry["height"], entry["freq"])
+        set_dpi_scale(dev, entry["scale"])
 
 
 def _clear_profiles():
@@ -636,12 +1041,7 @@ def _confirm_clear_profiles():
 def _save_current_to_slot(slot):
     global _unsaved_change
     profs = _load_profiles()
-    snap  = {}
-    for dev in get_monitors():
-        w, h, freq = get_current_resolution(dev)
-        scale, _   = get_dpi_scale(dev)
-        snap[dev]  = {"width": w, "height": h, "freq": freq, "scale": scale}
-    profs[slot] = {"monitors": snap}
+    profs[slot] = {"entries": _capture_profile_entries()}
     _save_profiles(profs)
     _unsaved_change = False
 
@@ -987,6 +1387,28 @@ def _build_full_menu(icon):
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Clear Saved Profiles...", make_clear_action()),
         ]
+        items.append(pystray.MenuItem("System - Display", lambda icon, item: open_windows_display_settings()))
+        available_displays = get_display_devices(active_only=False)
+        if len(available_displays) >= 2:
+            advanced_map = get_advanced_display_map(active_only=True)
+            internal_dev, external_dev = _pick_internal_external_displays(available_displays)
+
+            def vendor_for_device(dev):
+                if not dev:
+                    return None
+                info = advanced_map.get(dev, {})
+                return info.get("vendor") or get_monitor_vendor(dev) or get_monitor_display_name(dev)
+
+            first_vendor = vendor_for_device(internal_dev) or "Display 1"
+            second_vendor = vendor_for_device(external_dev) or "Display 2"
+            display_mode_sub = [
+                pystray.MenuItem(f"Show only on 1 [{first_vendor}]", lambda icon, item: open_windows_display_switch("/internal")),
+                pystray.MenuItem("Duplicate these displays", lambda icon, item: open_windows_display_switch("/clone")),
+                pystray.MenuItem("Extend these displays", lambda icon, item: open_windows_display_switch("/extend")),
+                pystray.MenuItem(f"Show only on 2 [{second_vendor}]", lambda icon, item: open_windows_display_switch("/external")),
+            ]
+            items.append(pystray.MenuItem("System - Display Mode", pystray.Menu(*display_mode_sub)))
+        items.append(pystray.Menu.SEPARATOR)
         items.append(pystray.MenuItem("More...", pystray.Menu(*more_sub)))
         items.append(pystray.MenuItem("Quit", lambda icon, item: icon.stop()))
         return pystray.Menu(*items)
