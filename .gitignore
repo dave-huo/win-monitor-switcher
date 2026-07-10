@@ -1,0 +1,11 @@
+# PyInstaller output
+dist/
+build/
+*.spec.bak
+
+# Python
+__pycache__/
+*.py[cod]
+
+# App data
+*.log
