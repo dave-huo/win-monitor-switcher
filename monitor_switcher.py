@@ -34,8 +34,8 @@ QDC_ALL_PATHS          = 0x00000001
 ERROR_SUCCESS          = 0
 DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL = 0x80000000
 DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS = 6
-DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED = 10
-DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED = 12
+DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED = 11
+DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED = 13
 
 # Undocumented DisplayConfig DPI device-info types.
 # These use negative enum values in Windows headers.
@@ -48,7 +48,7 @@ DCIT_SET_DPI_SCALE   = ctypes.c_uint32(-4).value
 DPI_PERCENTS   = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500]
 PROFILE_COUNT  = 3
 REVERT_SECS    = 15
-APP_VERSION    = "0.16"
+APP_VERSION    = "0.19"
 
 # ═══════════════════════════════════════════════════════════════════════════ #
 # Config / profiles                                                           #
@@ -409,6 +409,54 @@ def get_advanced_display_map(active_only=True):
         return {}
 
 
+def _get_available_display_targets():
+    """Return physically available DisplayConfig targets, independent of active mode."""
+    try:
+        num_paths = wintypes.UINT(0)
+        num_modes = wintypes.UINT(0)
+        if windll.user32.GetDisplayConfigBufferSizes(
+            QDC_ALL_PATHS, ctypes.byref(num_paths), ctypes.byref(num_modes)
+        ) != ERROR_SUCCESS or num_paths.value == 0:
+            return []
+
+        paths = (DC_PATH_INFO * num_paths.value)()
+        modes = (DC_MODE_INFO * num_modes.value)()
+        if windll.user32.QueryDisplayConfig(
+            QDC_ALL_PATHS,
+            ctypes.byref(num_paths), paths,
+            ctypes.byref(num_modes), modes,
+            None,
+        ) != ERROR_SUCCESS:
+            return []
+
+        targets = []
+        seen = set()
+        for path in paths:
+            tgt = path.targetInfo
+            key = (tgt.adapterId.HighPart, tgt.adapterId.LowPart, tgt.id)
+            if key in seen or not tgt.targetAvailable:
+                continue
+            seen.add(key)
+
+            req = DCINFO_TARGET_NAME()
+            req.header.type      = DCIT_GET_TARGET_NAME
+            req.header.size      = ctypes.sizeof(req)
+            req.header.adapterId = tgt.adapterId
+            req.header.id        = tgt.id
+            if windll.user32.DisplayConfigGetDeviceInfo(ctypes.byref(req.header)) != ERROR_SUCCESS:
+                continue
+
+            pnp_code = _decode_edid_manufacturer(req.edidManufactureId)
+            targets.append({
+                "vendor": _PNP_VENDOR_OVERRIDES.get(pnp_code, pnp_code) if pnp_code else None,
+                "friendly": (req.monitorFriendlyDeviceName or "").strip() or None,
+                "output_tech": req.outputTechnology,
+            })
+        return targets
+    except Exception:
+        return []
+
+
 def get_monitors():
     """Return list of active GDI device names (e.g. '\\\\.\\DISPLAY1')."""
     return get_display_devices(active_only=True)
@@ -522,20 +570,21 @@ def _get_display_sources(refresh=False):
         return {}
 
 
-def _get_display_output_tech_map():
+def _get_display_output_tech_map(active_only=False):
     """Return {gdi_device_name: output_technology} for display paths."""
     try:
+        query_flag = QDC_ONLY_ACTIVE_PATHS if active_only else QDC_ALL_PATHS
         num_paths = wintypes.UINT(0)
         num_modes = wintypes.UINT(0)
         if windll.user32.GetDisplayConfigBufferSizes(
-            QDC_ALL_PATHS, ctypes.byref(num_paths), ctypes.byref(num_modes)
+            query_flag, ctypes.byref(num_paths), ctypes.byref(num_modes)
         ) != ERROR_SUCCESS or num_paths.value == 0:
             return {}
 
         paths = (DC_PATH_INFO * num_paths.value)()
         modes = (DC_MODE_INFO * num_modes.value)()
         if windll.user32.QueryDisplayConfig(
-            QDC_ALL_PATHS,
+            query_flag,
             ctypes.byref(num_paths), paths,
             ctypes.byref(num_modes), modes,
             None,
@@ -607,6 +656,190 @@ def _pick_internal_external_displays(available_displays):
     if external is None or external == internal:
         external = next((d for d in available_displays if d != internal), internal)
     return internal, external
+
+
+def _get_connected_displays_for_mode():
+    """Return (devices, advanced_map) for displays that are physically available.
+
+    Prefer DisplayConfig targetAvailable so disconnected docks/monitors are not
+    shown, while still allowing mode switching when two displays are connected
+    but only one is currently active.
+    """
+    advanced_map = get_advanced_display_map(active_only=False)
+    connected = [
+        dev for dev, info in advanced_map.items()
+        if info.get("target_available")
+    ]
+
+    # Ensure currently active displays are included even if unavailable flags
+    # are incomplete on some drivers.
+    for dev in get_display_devices(active_only=True):
+        if dev not in connected:
+            connected.append(dev)
+
+    # Keep deterministic ordering by display number when available.
+    connected.sort(key=lambda d: (
+        advanced_map.get(d, {}).get("display_num") or 999,
+        d,
+    ))
+    return connected, advanced_map
+
+
+def _get_display_layouts():
+    """Return current display geometry for active monitors."""
+    layouts = []
+    for dev in get_monitors():
+        dm = DEVMODE()
+        dm.dmSize = ctypes.sizeof(dm)
+        if not windll.user32.EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
+            continue
+        layouts.append({
+            "device": dev,
+            "number": _display_number_from_gdi_name(dev),
+            "x": int(dm.dmPositionX),
+            "y": int(dm.dmPositionY),
+            "width": int(dm.dmPelsWidth),
+            "height": int(dm.dmPelsHeight),
+        })
+    layouts.sort(key=lambda d: (
+        d["number"] if d["number"] is not None else 999,
+        d["x"],
+        d["y"],
+    ))
+    return layouts
+
+
+def _get_display_mode_info(active_displays=None, advanced_map=None, output_tech_map=None):
+    """Return current mode details for menu labels/checkmarks."""
+    if active_displays is None:
+        active_displays = get_display_devices(active_only=True)
+
+    active_displays = list(active_displays)
+    active_count = len(active_displays)
+
+    internal_techs = {
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+    }
+
+    if advanced_map is None:
+        advanced_map = get_advanced_display_map(active_only=True)
+    if output_tech_map is None:
+        output_tech_map = _get_display_output_tech_map(active_only=True)
+
+    if active_count <= 1:
+        if not active_displays:
+            return {
+                "summary": "No active display",
+                "mode_key": None,
+                "active_count": 0,
+            }
+
+        dev = active_displays[0]
+        # Prefer target device metadata from the active path. GDI source names
+        # can be reused when switching between internal-only and external-only.
+        tech = advanced_map.get(dev, {}).get("output_tech")
+        if tech is None:
+            tech = output_tech_map.get(dev)
+
+        if tech is None:
+            mode_key = "single"
+            summary = "Mode: Single monitor"
+        elif tech in internal_techs:
+            mode_key = "internal"
+            summary = "Mode: Single monitor (internal)"
+        else:
+            mode_key = "external"
+            summary = "Mode: Single monitor (external)"
+        return {
+            "summary": summary,
+            "mode_key": mode_key,
+            "active_count": 1,
+        }
+
+    layouts = _get_display_layouts()
+    if len(layouts) <= 1:
+        return {
+            "summary": f"Mode: Single monitor ({active_count} active)",
+            "mode_key": "single",
+            "active_count": active_count,
+        }
+
+    first = (layouts[0]["x"], layouts[0]["y"], layouts[0]["width"], layouts[0]["height"])
+    is_duplicate = all(
+        (row["x"], row["y"], row["width"], row["height"]) == first
+        for row in layouts[1:]
+    )
+    if is_duplicate:
+        return {
+            "summary": f"Mode: {active_count} displays (duplicate)",
+            "mode_key": "clone",
+            "active_count": active_count,
+        }
+
+    return {
+        "summary": f"Mode: {active_count} displays (extend)",
+        "mode_key": "extend",
+        "active_count": active_count,
+    }
+
+
+def show_identify_overlay(duration_ms=1800):
+    """Show large temporary numbers on each active display, like Identify."""
+    def _run():
+        try:
+            layouts = _get_display_layouts()
+            if not layouts:
+                return
+
+            root = tk.Tk()
+            root.withdraw()
+
+            for idx, info in enumerate(layouts, start=1):
+                number = idx
+                win = tk.Toplevel(root)
+                win.overrideredirect(True)
+                win.attributes("-topmost", True)
+                try:
+                    win.attributes("-alpha", 0.92)
+                except Exception:
+                    pass
+                win.configure(bg="#11111b")
+
+                outer = tk.Frame(win, bg="#89b4fa", padx=4, pady=4)
+                outer.pack(fill="both", expand=True)
+                inner = tk.Frame(outer, bg="#1e1e2e", padx=24, pady=10)
+                inner.pack(fill="both", expand=True)
+
+                tk.Label(
+                    inner,
+                    text=str(number),
+                    font=("Segoe UI", 64, "bold"),
+                    fg="#cdd6f4",
+                    bg="#1e1e2e",
+                ).pack()
+
+                win.update_idletasks()
+                ww = win.winfo_reqwidth()
+                wh = win.winfo_reqheight()
+                cx = info["x"] + (info["width"] // 2)
+                cy = info["y"] + (info["height"] // 2)
+                win.geometry(f"{ww}x{wh}+{cx - ww // 2}+{cy - wh // 2}")
+
+            root.after(duration_ms, root.destroy)
+            root.mainloop()
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _switch_display_mode_with_identify(mode):
+    """Switch display mode and show identify overlay shortly after."""
+    if open_windows_display_switch(mode):
+        threading.Timer(0.9, show_identify_overlay).start()
 
 
 def get_dpi_scale(device_name, retry_on_miss=True):
@@ -1089,6 +1322,176 @@ def _check_external_change(icon):
         pass
 
 
+def _refresh_display_state_for_menu():
+    """Force a fresh hardware/topology read before building a tray menu."""
+    try:
+        with _source_cache_lock:
+            _source_cache.clear()
+        _get_display_sources(refresh=True)
+    except Exception:
+        pass
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+# Display-change listener                                                     #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+def _start_display_change_listener(get_icon):
+    """Spawn a hidden message-only window that listens for WM_DISPLAYCHANGE.
+
+    Windows broadcasts WM_DISPLAYCHANGE whenever a monitor is connected,
+    disconnected, or the resolution changes externally (e.g. USB-C dock swap).
+    On receipt we:
+      • Flush the stale display-source cache so the next DPI query is fresh.
+      • Reset _last_known_state to the new topology so _check_external_change
+        does not misfire and set the unsaved-change flag for a hardware event.
+      • Refresh the tray tooltip immediately.
+
+    get_icon: zero-argument callable that returns the current pystray icon (or None).
+    """
+    WM_DISPLAYCHANGE      = 0x007E
+    WM_DESTROY            = 0x0002
+    WM_POWERBROADCAST     = 0x0218
+    WM_DEVICECHANGE       = 0x0219
+    WM_TIMER              = 0x0113
+    PBT_APMRESUMESUSPEND  = 0x0007
+    PBT_APMRESUMEAUTOMATIC = 0x0012
+    DBT_DEVNODES_CHANGED  = 0x0007
+    PBT_POWERSETTINGCHANGE = 0x8013
+    DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000
+    REFRESH_TIMER_ID      = 1
+    REFRESH_DELAY_MS      = 1200
+    CLASS_NAME            = "MonitorSwitcherMsgWnd"
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    _WNDPROC_T = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t,
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+    )
+
+    class _WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize",        wintypes.UINT),
+            ("style",         wintypes.UINT),
+            ("lpfnWndProc",   _WNDPROC_T),
+            ("cbClsExtra",    ctypes.c_int),
+            ("cbWndExtra",    ctypes.c_int),
+            ("hInstance",     wintypes.HANDLE),
+            ("hIcon",         wintypes.HANDLE),
+            ("hCursor",       wintypes.HANDLE),
+            ("hbrBackground", wintypes.HANDLE),
+            ("lpszMenuName",  wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+            ("hIconSm",       wintypes.HANDLE),
+        ]
+
+    def _refresh_state():
+        # Flush stale display-source cache
+        with _source_cache_lock:
+            _source_cache.clear()
+        # Reset last-known state to current topology
+        with _last_known_lock:
+            _last_known_state.clear()
+            try:
+                _last_known_state.update(_capture_state())
+            except Exception:
+                pass
+        # Refresh tray tooltip
+        try:
+            icon = get_icon()
+            if icon is not None:
+                icon.title = f"Monitor Switcher  ·  {_current_state_summary()}"
+        except Exception:
+            pass
+
+    def _schedule_refresh(hwnd):
+        try:
+            windll.user32.SetTimer(hwnd, REFRESH_TIMER_ID, REFRESH_DELAY_MS, None)
+        except Exception:
+            pass
+
+    def _wndproc(hwnd, msg, wparam, lparam):
+        if msg == WM_DISPLAYCHANGE:
+            _refresh_state()
+            _schedule_refresh(hwnd)
+            return 0
+        if msg == WM_DEVICECHANGE and wparam == DBT_DEVNODES_CHANGED:
+            _refresh_state()
+            _schedule_refresh(hwnd)
+            return 0
+        if msg == WM_POWERBROADCAST:
+            if wparam in (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC, PBT_POWERSETTINGCHANGE):
+                _refresh_state()
+                _schedule_refresh(hwnd)
+            return 1
+        if msg == WM_TIMER and wparam == REFRESH_TIMER_ID:
+            try:
+                windll.user32.KillTimer(hwnd, REFRESH_TIMER_ID)
+            except Exception:
+                pass
+            _refresh_state()
+            return 0
+        if msg == WM_DESTROY:
+            windll.user32.PostQuitMessage(0)
+            return 0
+        return windll.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _register_power_setting(hwnd, guid_text):
+        try:
+            guid = GUID()
+            if windll.ole32.CLSIDFromString(guid_text, ctypes.byref(guid)) != 0:
+                return None
+            return windll.user32.RegisterPowerSettingNotification(
+                hwnd,
+                ctypes.byref(guid),
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        except Exception:
+            return None
+
+    def _run():
+        try:
+            proc      = _WNDPROC_T(_wndproc)
+            hinstance = windll.kernel32.GetModuleHandleW(None)
+            wc = _WNDCLASSEXW()
+            wc.cbSize        = ctypes.sizeof(wc)
+            wc.lpfnWndProc   = proc
+            wc.hInstance     = hinstance
+            wc.lpszClassName = CLASS_NAME
+            if not windll.user32.RegisterClassExW(ctypes.byref(wc)):
+                return
+            # HWND_MESSAGE (-3): message-only window, never shown on screen
+            hwnd = windll.user32.CreateWindowExW(
+                0, CLASS_NAME, None, 0,
+                0, 0, 0, 0,
+                ctypes.c_void_p(-3), None, hinstance, None,
+            )
+            if not hwnd:
+                return
+
+            # Best-effort registration: lid/display power events are useful on laptops.
+            # Handles are intentionally kept alive for the lifetime of this thread.
+            power_regs = []
+            power_regs.append(_register_power_setting(hwnd, "{BA3E0F4D-B817-4094-A2D1-D56379E6A0F3}"))  # GUID_LIDSWITCH_STATE_CHANGE
+            power_regs.append(_register_power_setting(hwnd, "{6FE69556-704A-47A0-8F24-C28D936FDA47}"))  # GUID_CONSOLE_DISPLAY_STATE
+
+            msg = wintypes.MSG()
+            while windll.user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                windll.user32.TranslateMessage(ctypes.byref(msg))
+                windll.user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 # ═══════════════════════════════════════════════════════════════════════════ #
 # Tray icon image                                                             #
 # ═══════════════════════════════════════════════════════════════════════════ #
@@ -1185,6 +1588,7 @@ def show_profiles_popup():
 def _build_profiles_menu(icon):
     """Left-click menu: only non-empty profiles + current state header."""
     try:
+        _refresh_display_state_for_menu()
         _check_external_change(icon)
         profiles = _load_profiles()
         monitors = get_monitors()
@@ -1200,6 +1604,8 @@ def _build_profiles_menu(icon):
             except Exception:
                 label = f"Display {idx+1}: (error reading settings)" if multi else "(error reading settings)"
             items.append(pystray.MenuItem(f"  {label}", lambda icon, item: None, enabled=False))
+        mode_info = _get_display_mode_info()
+        items.append(pystray.MenuItem(f"  {mode_info['summary']}", lambda icon, item: None, enabled=False))
         items.append(pystray.Menu.SEPARATOR)
 
         filled = [(i, p) for i, p in enumerate(profiles) if p is not None]
@@ -1231,6 +1637,7 @@ def _build_profiles_menu(icon):
 def _build_full_menu(icon):
     global _unsaved_change
     try:
+        _refresh_display_state_for_menu()
         _check_external_change(icon)
         profiles = _load_profiles()
         monitors = get_monitors()
@@ -1249,6 +1656,8 @@ def _build_full_menu(icon):
             cur_parts.append(label)
         for part in cur_parts:
             items.append(pystray.MenuItem(f"  {part}", lambda icon, item: None, enabled=False))
+        mode_info = _get_display_mode_info()
+        items.append(pystray.MenuItem(f"  {mode_info['summary']}", lambda icon, item: None, enabled=False))
         items.append(pystray.Menu.SEPARATOR)
 
         # ── Saved profiles (at top) ─────────────────────────────────────────── #
@@ -1388,26 +1797,67 @@ def _build_full_menu(icon):
             pystray.MenuItem("Clear Saved Profiles...", make_clear_action()),
         ]
         items.append(pystray.MenuItem("System - Display", lambda icon, item: open_windows_display_settings()))
-        available_displays = get_display_devices(active_only=False)
-        if len(available_displays) >= 2:
-            advanced_map = get_advanced_display_map(active_only=True)
-            internal_dev, external_dev = _pick_internal_external_displays(available_displays)
+        available_displays, advanced_map = _get_connected_displays_for_mode()
+        internal_dev, external_dev = _pick_internal_external_displays(available_displays)
 
-            def vendor_for_device(dev):
-                if not dev:
-                    return None
-                info = advanced_map.get(dev, {})
-                return info.get("vendor") or get_monitor_vendor(dev) or get_monitor_display_name(dev)
+        internal_techs = {
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+        }
+        active_displays = get_display_devices(active_only=True)
+        active_advanced_map = get_advanced_display_map(active_only=True)
+        output_tech_map = _get_display_output_tech_map(active_only=True)
+        mode_info = _get_display_mode_info(
+            active_displays=active_displays,
+            advanced_map=active_advanced_map,
+            output_tech_map=output_tech_map,
+        )
+        current_mode_key = mode_info.get("mode_key")
 
-            first_vendor = vendor_for_device(internal_dev) or "Display 1"
-            second_vendor = vendor_for_device(external_dev) or "Display 2"
-            display_mode_sub = [
-                pystray.MenuItem(f"Show only on 1 [{first_vendor}]", lambda icon, item: open_windows_display_switch("/internal")),
-                pystray.MenuItem("Duplicate these displays", lambda icon, item: open_windows_display_switch("/clone")),
-                pystray.MenuItem("Extend these displays", lambda icon, item: open_windows_display_switch("/extend")),
-                pystray.MenuItem(f"Show only on 2 [{second_vendor}]", lambda icon, item: open_windows_display_switch("/external")),
-            ]
-            items.append(pystray.MenuItem("System - Display Mode", pystray.Menu(*display_mode_sub)))
+        available_targets = _get_available_display_targets()
+        external_targets = [
+            target for target in available_targets
+            if target.get("output_tech") not in internal_techs
+        ]
+        has_external = bool(external_targets)
+
+        def label_for_device(dev, role):
+            if not dev:
+                return None
+            info = advanced_map.get(dev, {})
+            tech = info.get("output_tech")
+            if role == "internal" and tech in internal_techs:
+                return "Built-in display"
+
+            if role == "internal":
+                return "Built-in display"
+
+            return info.get("vendor") or get_monitor_vendor(dev) or "External display"
+
+        first_vendor = label_for_device(internal_dev, "internal") or "Display 1"
+        second_vendor = None
+        if external_targets:
+            second_vendor = external_targets[0].get("vendor")
+        if not second_vendor and has_external:
+            second_vendor = label_for_device(external_dev, "external")
+        second_vendor = second_vendor or "External display"
+
+        def mode_caption(mode_key, text):
+            mark = "✓" if current_mode_key == mode_key else " "
+            return f"{mark} {text}"
+
+        display_mode_sub = [
+            pystray.MenuItem("Identify", lambda icon, item: show_identify_overlay(), enabled=bool(available_displays)),
+            pystray.MenuItem("  (Windows may renumber displays after a mode switch)", lambda icon, item: None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(mode_caption("internal", f"Show only on Internal [{first_vendor}]"), lambda icon, item: _switch_display_mode_with_identify("/internal"), enabled=bool(internal_dev)),
+            pystray.MenuItem(mode_caption("clone", "Duplicate these displays"), lambda icon, item: _switch_display_mode_with_identify("/clone"), enabled=has_external),
+            pystray.MenuItem(mode_caption("extend", "Extend these displays"), lambda icon, item: _switch_display_mode_with_identify("/extend"), enabled=has_external),
+            pystray.MenuItem(mode_caption("external", f"Show only on External [{second_vendor}]"), lambda icon, item: _switch_display_mode_with_identify("/external"), enabled=has_external),
+        ]
+        items.append(pystray.MenuItem("System - Display Mode", pystray.Menu(*display_mode_sub)))
         items.append(pystray.Menu.SEPARATOR)
         items.append(pystray.MenuItem("More...", pystray.Menu(*more_sub)))
         items.append(pystray.MenuItem("Quit", lambda icon, item: icon.stop()))
@@ -1476,6 +1926,7 @@ def main():
         f"Monitor Switcher  ·  {_current_state_summary()}",
     )
     icon.menu = pystray.Menu(lambda: _build_full_menu(icon))
+    _start_display_change_listener(lambda: icon)
     icon.run()
 
 
