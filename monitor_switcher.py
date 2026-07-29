@@ -75,6 +75,25 @@ _logger = logging.getLogger("MonitorSwitcher")
 _logging_ready = False
 _fault_log_handle = None
 _heartbeat_stop = threading.Event()
+_heartbeat_started = False
+_debug_logging_enabled = False
+
+
+def _is_debug_logging_enabled(config=None):
+    cfg = config if isinstance(config, dict) else _load_config()
+    return bool(cfg.get("debug_logging", False))
+
+
+def _set_debug_logging_enabled(enabled):
+    global _debug_logging_enabled
+    _debug_logging_enabled = bool(enabled)
+    _logger.setLevel(logging.INFO if _debug_logging_enabled else logging.WARNING)
+
+
+def _save_debug_logging_setting(enabled):
+    config = _load_config()
+    config["debug_logging"] = bool(enabled)
+    _save_config(config)
 
 
 def _setup_logging():
@@ -83,7 +102,11 @@ def _setup_logging():
     if _logging_ready:
         return
 
-    _logger.setLevel(logging.INFO)
+    _set_debug_logging_enabled(_is_debug_logging_enabled())
+    if not _debug_logging_enabled:
+        _logging_ready = True
+        return
+
     # RotatingFileHandler may force append mode when rotation is enabled.
     # Explicitly truncate at startup so each launch starts with a fresh log.
     with open(LOG_FILE, "w", encoding="utf-8"):
@@ -102,7 +125,6 @@ def _setup_logging():
     _logger.addHandler(handler)
     _logger.propagate = False
     _logging_ready = True
-    _logger.info("MonitorSwitcher start | version=%s", APP_VERSION)
 
 
 def _setup_fault_logging():
@@ -141,8 +163,15 @@ def _on_process_exit():
 
 def _start_heartbeat():
     """Periodic breadcrumb so abrupt exits show a recent timestamp."""
+    global _heartbeat_started
+    if _heartbeat_started:
+        return
+    _heartbeat_started = True
+
     def _run():
         while not _heartbeat_stop.wait(20):
+            if not _debug_logging_enabled:
+                continue
             try:
                 _logger.info("Heartbeat | active_threads=%d", threading.active_count())
                 _flush_log_handlers()
@@ -154,6 +183,8 @@ def _start_heartbeat():
 
 def _trace_event(message, *args):
     """Lightweight event trace for action flow diagnostics."""
+    if not _debug_logging_enabled:
+        return
     try:
         _logger.info(message, *args)
     except Exception:
@@ -218,10 +249,12 @@ def _load_config():
         with open(CONFIG_FILE, "r") as fh:
             data = json.load(fh)
         if isinstance(data, dict):
+            if "debug_logging" not in data:
+                data["debug_logging"] = False
             return data
     except Exception:
         pass
-    return {"profiles": [], "recent_profiles": []}
+    return {"profiles": [], "recent_profiles": [], "debug_logging": False}
 
 
 def _save_profiles(profiles):
@@ -2151,8 +2184,26 @@ def _build_full_menu(icon):
                     _clear_profiles()
             return action
 
+        def make_toggle_debug_logging_action():
+            def action(icon, item):
+                current = _is_debug_logging_enabled()
+                new_value = not current
+                _save_debug_logging_setting(new_value)
+                _logger.warning(
+                    "Debug logging setting updated | enabled=%s | restart required",
+                    new_value,
+                )
+                _flush_log_handlers()
+            return action
+
         more_sub = [
             pystray.MenuItem(f"Version {APP_VERSION}", lambda icon, item: None, enabled=False),
+            pystray.MenuItem(
+                "Debug Logging",
+                make_toggle_debug_logging_action(),
+                checked=lambda item: _is_debug_logging_enabled(),
+            ),
+            pystray.MenuItem("  (restart required)", lambda icon, item: None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Clear Saved Profiles...", make_clear_action()),
         ]
@@ -2237,7 +2288,8 @@ def _build_full_menu(icon):
 
 def main():
     _setup_logging()
-    _setup_fault_logging()
+    if _debug_logging_enabled:
+        _setup_fault_logging()
     _install_exception_hooks()
     atexit.register(_on_process_exit)
     _start_heartbeat()
