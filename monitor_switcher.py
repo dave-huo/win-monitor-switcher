@@ -12,11 +12,17 @@ No admin rights required.
 import ctypes
 import ctypes.wintypes as wintypes
 from ctypes import windll
+import atexit
+import faulthandler
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
+import sys
 import threading
 import tkinter as tk
+import time
 
 import pystray
 from PIL import Image, ImageDraw
@@ -49,7 +55,7 @@ DPI_PERCENTS   = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500]
 PROFILE_COUNT  = 3
 RECENT_PROFILE_COUNT = 3
 REVERT_SECS    = 15
-APP_VERSION    = "0.20"
+APP_VERSION    = "0.21"
 
 # ═══════════════════════════════════════════════════════════════════════════ #
 # Config / profiles                                                           #
@@ -58,10 +64,118 @@ APP_VERSION    = "0.20"
 _APPDATA    = os.environ.get("APPDATA", os.path.expanduser("~"))
 CONFIG_DIR  = os.path.join(_APPDATA, "MonitorSwitcher")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "profiles.json")
+LOG_FILE    = os.path.join(CONFIG_DIR, "monitor_switcher.log")
+FAULT_LOG_FILE = os.path.join(CONFIG_DIR, "monitor_switcher_fault.log")
 os.makedirs(CONFIG_DIR, exist_ok=True)
 
 # True after the user confirms a change and has not yet saved it to a profile
 _unsaved_change = False
+
+_logger = logging.getLogger("MonitorSwitcher")
+_logging_ready = False
+_fault_log_handle = None
+_heartbeat_stop = threading.Event()
+
+
+def _setup_logging():
+    """Configure rotating file logs under %APPDATA%\MonitorSwitcher."""
+    global _logging_ready
+    if _logging_ready:
+        return
+
+    _logger.setLevel(logging.INFO)
+    # RotatingFileHandler may force append mode when rotation is enabled.
+    # Explicitly truncate at startup so each launch starts with a fresh log.
+    with open(LOG_FILE, "w", encoding="utf-8"):
+        pass
+    handler = RotatingFileHandler(
+        LOG_FILE,
+        mode="a",
+        maxBytes=1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s | %(levelname)s | %(threadName)s | %(message)s",
+        "%Y-%m-%d %H:%M:%S",
+    ))
+    _logger.addHandler(handler)
+    _logger.propagate = False
+    _logging_ready = True
+    _logger.info("MonitorSwitcher start | version=%s", APP_VERSION)
+
+
+def _setup_fault_logging():
+    """Enable low-level fault dumps for hard crashes (e.g. access violations)."""
+    global _fault_log_handle
+    if _fault_log_handle is not None:
+        return
+    try:
+        _fault_log_handle = open(FAULT_LOG_FILE, "w", encoding="utf-8")
+        _fault_log_handle.write(
+            f"\n==== Session start {time.strftime('%Y-%m-%d %H:%M:%S')} v{APP_VERSION} ====\n"
+        )
+        _fault_log_handle.flush()
+        faulthandler.enable(file=_fault_log_handle, all_threads=True)
+        _logger.info("Fault handler enabled | path=%s", FAULT_LOG_FILE)
+    except Exception:
+        _logger.exception("Failed to enable fault handler logging")
+
+
+def _flush_log_handlers():
+    for handler in list(_logger.handlers):
+        try:
+            handler.flush()
+        except Exception:
+            pass
+
+
+def _on_process_exit():
+    """Best-effort normal-exit marker; absent marker suggests abrupt termination."""
+    try:
+        _logger.info("Process exiting (atexit)")
+        _flush_log_handlers()
+    except Exception:
+        pass
+
+
+def _start_heartbeat():
+    """Periodic breadcrumb so abrupt exits show a recent timestamp."""
+    def _run():
+        while not _heartbeat_stop.wait(20):
+            try:
+                _logger.info("Heartbeat | active_threads=%d", threading.active_count())
+                _flush_log_handlers()
+            except Exception:
+                pass
+
+    threading.Thread(target=_run, name="ms-heartbeat", daemon=True).start()
+
+
+def _trace_event(message, *args):
+    """Lightweight event trace for action flow diagnostics."""
+    try:
+        _logger.info(message, *args)
+    except Exception:
+        pass
+
+
+def _install_exception_hooks():
+    """Log uncaught exceptions from the main thread and worker threads."""
+    def _main_hook(exc_type, exc_value, exc_traceback):
+        _logger.exception("Uncaught exception in main thread", exc_info=(exc_type, exc_value, exc_traceback))
+
+    sys.excepthook = _main_hook
+
+    if hasattr(threading, "excepthook"):
+        def _thread_hook(args):
+            thread_name = args.thread.name if args.thread else "unknown"
+            _logger.exception(
+                "Uncaught exception in thread %s",
+                thread_name,
+                exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+            )
+        threading.excepthook = _thread_hook
 
 
 def open_windows_display_settings():
@@ -857,17 +971,20 @@ def show_identify_overlay(duration_ms=1800):
             root.after(duration_ms, root.destroy)
             root.mainloop()
         except Exception:
-            pass
-
-    threading.Thread(target=_run, daemon=True).start()
+            _logger.exception("Identify overlay failed")
+    _run()
 
 
 def _switch_display_mode_with_identify(mode):
     """Switch display mode and show identify overlay shortly after."""
+    _trace_event("Display mode switch requested | mode=%s", mode)
     if open_windows_display_switch(mode):
+        _trace_event("Display mode switch launched | mode=%s", mode)
         threading.Timer(0.9, show_identify_overlay).start()
         # Display mode updates settle asynchronously after DisplaySwitch.exe exits.
         threading.Timer(1.6, _record_recent_profile_from_current).start()
+    else:
+        _trace_event("Display mode switch launch failed | mode=%s", mode)
 
 
 def _mode_key_to_display_switch_arg(mode_key, mode_summary=None):
@@ -893,8 +1010,11 @@ def _switch_to_mode_key(mode_key, mode_summary=None):
     """Best-effort topology switch for a recorded mode key."""
     arg = _mode_key_to_display_switch_arg(mode_key, mode_summary=mode_summary)
     if not arg:
+        _trace_event("No display mode argument mapped | mode_key=%s mode_summary=%s", mode_key, mode_summary)
         return False
-    return open_windows_display_switch(arg)
+    ok = open_windows_display_switch(arg)
+    _trace_event("Display mode switch by key | mode_key=%s arg=%s launched=%s", mode_key, arg, ok)
+    return ok
 
 
 def get_dpi_scale(device_name, retry_on_miss=True):
@@ -1005,11 +1125,14 @@ def show_revert_dialog(on_keep, on_revert, secs=REVERT_SECS):
     """Show a non-blocking countdown dialog.  Calls on_keep() or on_revert()."""
     if not _dialog_lock.acquire(blocking=False):
         # A dialog is already open — treat the new change as confirmed
+        _trace_event("Revert dialog skipped: another dialog already open")
         on_keep()
         return
 
     def _run():
+        root = None
         try:
+            _trace_event("Revert dialog opened | secs=%s", secs)
             root = tk.Tk()
             root.title("Keep Display Settings?")
             root.resizable(False, False)
@@ -1038,6 +1161,42 @@ def show_revert_dialog(on_keep, on_revert, secs=REVERT_SECS):
                          f"Reverting automatically in {remaining[0]} s…"
                 )
 
+            def recenter(force=False):
+                """Center on the current primary desktop size; re-run after mode/resolution settles."""
+                try:
+                    root.update_idletasks()
+                    ww = root.winfo_reqwidth()
+                    wh = root.winfo_reqheight()
+                    sw = root.winfo_screenwidth()
+                    sh = root.winfo_screenheight()
+                    x = max(0, (sw - ww) // 2)
+                    y = max(0, (sh - wh) // 2)
+                    root.geometry(f"{ww}x{wh}+{x}+{y}")
+                    if force:
+                        _trace_event("Revert dialog recentered | sw=%s sh=%s x=%s y=%s", sw, sh, x, y)
+                except Exception:
+                    _logger.exception("Failed to recenter revert dialog")
+
+            def ensure_focus():
+                try:
+                    hwnd = root.winfo_id()
+                    SW_SHOWNORMAL = 1
+                    SWP_NOSIZE = 0x0001
+                    SWP_NOMOVE = 0x0002
+                    HWND_TOPMOST = -1
+                    windll.user32.ShowWindow(hwnd, SW_SHOWNORMAL)
+                    windll.user32.BringWindowToTop(hwnd)
+                    windll.user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+                    windll.user32.SetForegroundWindow(hwnd)
+                    windll.user32.SetActiveWindow(hwnd)
+                    root.lift()
+                    root.attributes("-topmost", True)
+                    root.focus_force()
+                    root.grab_set()
+                    keep_btn.focus_set()
+                except Exception:
+                    _logger.exception("Failed to focus/grab revert dialog")
+
             def do_keep():
                 kept[0] = True
                 root.destroy()
@@ -1048,45 +1207,68 @@ def show_revert_dialog(on_keep, on_revert, secs=REVERT_SECS):
             def tick():
                 remaining[0] -= 1
                 refresh_label()
+                recenter()
                 if remaining[0] <= 0:
                     do_revert()
                 else:
                     root.after(1000, tick)
 
             refresh_label()
+            recenter(force=True)
             root.after(1000, tick)
 
             bf = tk.Frame(outer, bg="#1e1e2e")
             bf.pack()
-            tk.Button(
+            keep_btn = tk.Button(
                 bf, text="✓  Keep Settings", width=16,
                 bg="#89b4fa", fg="#1e1e2e", relief="flat",
                 activebackground="#74c7ec", cursor="hand2",
                 command=do_keep,
-            ).pack(side="left", padx=6)
-            tk.Button(
+            )
+            keep_btn.pack(side="left", padx=6)
+            revert_btn = tk.Button(
                 bf, text="↩  Revert", width=12,
                 bg="#45475a", fg="#cdd6f4", relief="flat",
                 activebackground="#585b70", cursor="hand2",
                 command=do_revert,
-            ).pack(side="left", padx=6)
+            )
+            revert_btn.pack(side="left", padx=6)
 
             root.protocol("WM_DELETE_WINDOW", do_revert)
-            root.update_idletasks()
-            w = root.winfo_reqwidth()
-            h = root.winfo_reqheight()
-            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-            root.geometry(f"+{(sw - w) // 2}+{(sh - h) // 2}")
+            root.bind("<Return>", lambda e: do_keep())
+            root.bind("<Escape>", lambda e: do_revert())
+            root.bind("<KP_Enter>", lambda e: do_keep())
+            # Run a few delayed focus+center passes while Windows finalizes mode changes.
+            root.after(10, ensure_focus)
+            root.after(80, ensure_focus)
+            root.after(180, ensure_focus)
+            root.after(320, ensure_focus)
+            root.after(550, ensure_focus)
+            root.after(900, ensure_focus)
+            root.after(200, lambda: recenter(force=True))
+            root.after(700, lambda: recenter(force=True))
+            root.after(1300, lambda: recenter(force=True))
             root.mainloop()
 
             if kept[0]:
+                _trace_event("Revert dialog result: keep")
                 on_keep()
             else:
+                _trace_event("Revert dialog result: revert")
                 on_revert()
         finally:
+            if root is not None:
+                try:
+                    root.grab_release()
+                except Exception:
+                    pass
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
             _dialog_lock.release()
 
-    threading.Thread(target=_run, daemon=True).start()
+    _run()
 
 
 # ═══════════════════════════════════════════════════════════════════════════ #
@@ -1098,11 +1280,13 @@ def _profile_summary(profile):
     entries = _iter_profile_entries(profile)
     if not entries:
         return None
+    mode = profile.get("mode_summary")
     parts = []
     for s in entries:
         monitor = _monitor_label(s.get("monitor_name", "monitor"))
         parts.append(f"{monitor} | {s['width']}×{s['height']} @{s['freq']}Hz | {s['scale']}%")
-    return "  |  ".join(parts)
+    detail = "  |  ".join(parts)
+    return f"{mode}  |  {detail}" if mode else detail
 
 
 def _recent_profile_summary(profile):
@@ -1131,14 +1315,7 @@ def _recent_profile_signature(profile):
 def _record_recent_profile_from_current():
     """Capture current mode + resolution shape and store as most-recent."""
     try:
-        current = {
-            "mode_key": None,
-            "mode_summary": "Mode: unknown",
-            "entries": _capture_profile_entries(),
-        }
-        mode_info = _get_display_mode_info()
-        current["mode_key"] = mode_info.get("mode_key")
-        current["mode_summary"] = mode_info.get("summary") or "Mode: unknown"
+        current = _capture_profile_payload()
 
         current_sig = _recent_profile_signature(current)
         if current_sig is None:
@@ -1157,7 +1334,7 @@ def _record_recent_profile_from_current():
         deduped.insert(0, current)
         _save_recent_profiles(deduped[:RECENT_PROFILE_COUNT])
     except Exception:
-        pass
+        _logger.exception("Failed to record recent profile")
 
 
 def _monitor_label(device_name):
@@ -1190,6 +1367,16 @@ def _capture_profile_entries():
             "scale": scale,
         })
     return entries
+
+
+def _capture_profile_payload():
+    """Capture profile payload including display mode and per-monitor settings."""
+    mode_info = _get_display_mode_info()
+    return {
+        "mode_key": mode_info.get("mode_key"),
+        "mode_summary": mode_info.get("summary") or "Mode: unknown",
+        "entries": _capture_profile_entries(),
+    }
 
 
 def _iter_profile_entries(profile):
@@ -1268,6 +1455,12 @@ def _profile_matches_current(profile):
     if not entries:
         return False
 
+    expected_mode = profile.get("mode_key")
+    if expected_mode:
+        current_mode = _get_display_mode_info().get("mode_key")
+        if current_mode != expected_mode:
+            return False
+
     current_rows = _current_monitor_rows()
     current_by_id = {row["monitor_id"]: row for row in current_rows}
     current_by_name = {row["monitor_name"]: row for row in current_rows}
@@ -1283,22 +1476,65 @@ def _profile_matches_current(profile):
     return True
 
 
-def _apply_profile(profile):
+def _apply_profile(profile, on_applied=None):
     entries = _iter_profile_entries(profile)
     if not entries:
-        return
+        _trace_event("Apply profile skipped: no entries")
+        return False
 
-    current_rows = _current_monitor_rows()
-    current_by_id = {row["monitor_id"]: row for row in current_rows}
-    current_by_name = {row["monitor_name"]: row for row in current_rows}
+    if on_applied is None:
+        on_applied = lambda switched_mode, original_mode: None
 
-    for entry in entries:
-        target = _find_target_monitor(entry, current_by_id, current_by_name)
-        if target is None:
-            continue
-        dev = target["monitor_name"]
-        apply_resolution(dev, entry["width"], entry["height"], entry["freq"])
-        set_dpi_scale(dev, entry["scale"])
+    original_mode = _get_display_mode_info().get("mode_key")
+    target_mode = profile.get("mode_key")
+    _trace_event("Apply profile start | original_mode=%s target_mode=%s entries=%d", original_mode, target_mode, len(entries))
+    switched_mode = False
+    if target_mode and target_mode != original_mode:
+        switched_mode = _switch_to_mode_key(target_mode, mode_summary=profile.get("mode_summary"))
+
+    def _apply_entries():
+        current_rows = _current_monitor_rows()
+        current_by_id = {row["monitor_id"]: row for row in current_rows}
+        current_by_name = {row["monitor_name"]: row for row in current_rows}
+
+        for entry in entries:
+            target = _find_target_monitor(entry, current_by_id, current_by_name)
+            if target is None:
+                _trace_event("Apply profile entry skipped: target not found | monitor_name=%s", entry.get("monitor_name"))
+                continue
+            dev = target["monitor_name"]
+            apply_resolution(dev, entry["width"], entry["height"], entry["freq"])
+            set_dpi_scale(dev, entry["scale"])
+        _trace_event("Apply profile entries finished | switched_mode=%s", switched_mode)
+        on_applied(switched_mode, original_mode)
+
+    if switched_mode:
+        # Keep the full apply flow on the caller thread; creating UI from
+        # transient worker threads has caused hard crashes on Windows.
+        time.sleep(1.1)
+    _apply_entries()
+    return True
+
+
+def _apply_profile_with_confirm(profile, icon=None, mark_unsaved=False):
+    """Apply mode-aware profile and show keep/revert confirmation."""
+    _trace_event("Apply profile with confirm | mark_unsaved=%s", mark_unsaved)
+    snap = capture_snapshot()
+
+    def _after_apply(switched_mode, original_mode):
+        def on_revert(s=snap, switched=switched_mode, om=original_mode):
+            if switched and om:
+                _switch_to_mode_key(om)
+                threading.Timer(1.1, lambda: restore_snapshot(s)).start()
+            else:
+                restore_snapshot(s)
+
+        show_revert_dialog(
+            on_keep=lambda i=icon: _on_settings_kept(icon=i, mark_unsaved=mark_unsaved),
+            on_revert=on_revert,
+        )
+
+    return _apply_profile(profile, on_applied=_after_apply)
 
 
 def _clear_profiles():
@@ -1315,9 +1551,9 @@ def _clear_profiles():
 def _confirm_clear_profiles():
     """Return True only when user confirms profile deletion."""
     result = {"keep": False}
-    done = threading.Event()
 
     def _run():
+        root = None
         try:
             root = tk.Tk()
             root.title("Monitor Switcher")
@@ -1374,17 +1610,20 @@ def _confirm_clear_profiles():
             root.geometry(f"+{(sw - w) // 2}+{(sh - h) // 2}")
             root.mainloop()
         finally:
-            done.set()
+            if root is not None:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
 
-    threading.Thread(target=_run, daemon=True).start()
-    done.wait()
+    _run()
     return result["keep"]
 
 
 def _save_current_to_slot(slot):
     global _unsaved_change
     profs = _load_profiles()
-    profs[slot] = {"entries": _capture_profile_entries()}
+    profs[slot] = _capture_profile_payload()
     _save_profiles(profs)
     _unsaved_change = False
 
@@ -1429,7 +1668,7 @@ def _on_settings_kept(icon=None, mark_unsaved=True):
         if icon is not None:
             icon.title = f"Monitor Switcher  ·  {_current_state_summary()}"
     except Exception:
-        pass
+        _logger.exception("Failed to update tray tooltip after settings keep")
 
 
 def _check_external_change(icon):
@@ -1444,7 +1683,7 @@ def _check_external_change(icon):
     try:
         icon.title = f"Monitor Switcher  ·  {_current_state_summary()}"
     except Exception:
-        pass
+        _logger.exception("Failed to refresh tray tooltip on external change check")
 
 
 def _refresh_display_state_for_menu():
@@ -1454,7 +1693,7 @@ def _refresh_display_state_for_menu():
             _source_cache.clear()
         _get_display_sources(refresh=True)
     except Exception:
-        pass
+        _logger.exception("Failed to refresh display state cache for menu")
 
 
 # ═══════════════════════════════════════════════════════════════════════════ #
@@ -1527,20 +1766,20 @@ def _start_display_change_listener(get_icon):
             try:
                 _last_known_state.update(_capture_state())
             except Exception:
-                pass
+                _logger.exception("Failed to capture state during listener refresh")
         # Refresh tray tooltip
         try:
             icon = get_icon()
             if icon is not None:
                 icon.title = f"Monitor Switcher  ·  {_current_state_summary()}"
         except Exception:
-            pass
+            _logger.exception("Listener failed to refresh tray tooltip")
 
     def _schedule_refresh(hwnd):
         try:
             windll.user32.SetTimer(hwnd, REFRESH_TIMER_ID, REFRESH_DELAY_MS, None)
         except Exception:
-            pass
+            _logger.exception("Listener failed to schedule refresh timer")
 
     def _wndproc(hwnd, msg, wparam, lparam):
         if msg == WM_DISPLAYCHANGE:
@@ -1560,7 +1799,7 @@ def _start_display_change_listener(get_icon):
             try:
                 windll.user32.KillTimer(hwnd, REFRESH_TIMER_ID)
             except Exception:
-                pass
+                _logger.exception("Listener failed to kill refresh timer")
             _refresh_state()
             return 0
         if msg == WM_DESTROY:
@@ -1579,6 +1818,7 @@ def _start_display_change_listener(get_icon):
                 DEVICE_NOTIFY_WINDOW_HANDLE,
             )
         except Exception:
+            _logger.exception("Failed to register power setting notification")
             return None
 
     def _run():
@@ -1612,7 +1852,7 @@ def _start_display_change_listener(get_icon):
                 windll.user32.TranslateMessage(ctypes.byref(msg))
                 windll.user32.DispatchMessageW(ctypes.byref(msg))
         except Exception:
-            pass
+            _logger.exception("Display change listener thread crashed")
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -1668,12 +1908,7 @@ def show_profiles_popup():
                     root.destroy()
                     if p is None:
                         return
-                    snap = capture_snapshot()
-                    _apply_profile(p)
-                    show_revert_dialog(
-                        on_keep=lambda: None,
-                        on_revert=lambda s=snap: restore_snapshot(s),
-                    )
+                    _apply_profile_with_confirm(p, icon=None, mark_unsaved=False)
                 return apply
 
             tk.Button(
@@ -1744,30 +1979,7 @@ def _build_profiles_menu(icon):
 
                 def make_apply_recent(p=recent):
                     def action(icon, item):
-                        snap = capture_snapshot()
-                        original_mode = _get_display_mode_info().get("mode_key")
-                        target_mode = p.get("mode_key")
-                        switched_mode = _switch_to_mode_key(target_mode, mode_summary=p.get("mode_summary"))
-
-                        def apply_and_prompt():
-                            _apply_profile(p)
-
-                            def on_revert(s=snap, om=original_mode):
-                                if switched_mode:
-                                    _switch_to_mode_key(om)
-                                    threading.Timer(1.1, lambda: restore_snapshot(s)).start()
-                                else:
-                                    restore_snapshot(s)
-
-                            show_revert_dialog(
-                                on_keep=lambda i=icon: _on_settings_kept(icon=i, mark_unsaved=False),
-                                on_revert=on_revert,
-                            )
-
-                        if switched_mode:
-                            threading.Timer(1.1, apply_and_prompt).start()
-                        else:
-                            apply_and_prompt()
+                        _apply_profile_with_confirm(p, icon=icon, mark_unsaved=False)
                     return action
 
                 items.append(pystray.MenuItem(f"    {summary}", make_apply_recent()))
@@ -1785,12 +1997,7 @@ def _build_profiles_menu(icon):
 
                 def make_apply(p=prof):
                     def action(icon, item):
-                        snap = capture_snapshot()
-                        _apply_profile(p)
-                        show_revert_dialog(
-                            on_keep=lambda i=icon: _on_settings_kept(icon=i, mark_unsaved=False),
-                            on_revert=lambda s=snap: restore_snapshot(s),
-                        )
+                        _apply_profile_with_confirm(p, icon=icon, mark_unsaved=False)
                     return action
                 items.append(pystray.MenuItem(caption, make_apply()))
         else:
@@ -1798,6 +2005,7 @@ def _build_profiles_menu(icon):
 
         return pystray.Menu(*items)
     except Exception:
+        _logger.exception("Failed to build left-click profiles menu")
         # Fallback menu if building fails
         return pystray.Menu(
             pystray.MenuItem("(menu error)", lambda icon, item: None, enabled=False),
@@ -1845,12 +2053,7 @@ def _build_full_menu(icon):
                 def action(icon, item):
                     if p is None:
                         return
-                    snap = capture_snapshot()
-                    _apply_profile(p)
-                    show_revert_dialog(
-                        on_keep=lambda i=icon: _on_settings_kept(icon=i, mark_unsaved=False),
-                        on_revert=lambda s=snap: restore_snapshot(s),
-                    )
+                    _apply_profile_with_confirm(p, icon=icon, mark_unsaved=False)
                 return action
 
             items.append(pystray.MenuItem(caption, make_apply_profile(), enabled=(prof is not None)))
@@ -2020,6 +2223,7 @@ def _build_full_menu(icon):
         items.append(pystray.MenuItem("Quit", lambda icon, item: icon.stop()))
         return pystray.Menu(*items)
     except Exception:
+        _logger.exception("Failed to build full tray menu")
         # Fallback menu if building fails
         return pystray.Menu(
             pystray.MenuItem("(menu error)", lambda icon, item: None, enabled=False),
@@ -2032,13 +2236,21 @@ def _build_full_menu(icon):
 # ═══════════════════════════════════════════════════════════════════════════ #
 
 def main():
+    _setup_logging()
+    _setup_fault_logging()
+    _install_exception_hooks()
+    atexit.register(_on_process_exit)
+    _start_heartbeat()
+
     # Single-instance guard: prevent duplicate tray icons/processes.
     mutex_name = "Local\\MonitorSwitcherSingleInstance"
     kernel32 = ctypes.windll.kernel32
     mutex = kernel32.CreateMutexW(None, False, mutex_name)
     if not mutex:
+        _logger.error("CreateMutexW failed; aborting startup")
         return
     if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        _logger.info("Another MonitorSwitcher instance is already running; exiting")
         return
 
     # Declare per-monitor DPI awareness so Windows doesn't kill or virtualize
@@ -2049,7 +2261,7 @@ def main():
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(2)
         except Exception:
-            pass
+            _logger.exception("Failed to set process DPI awareness")
 
     # Subclass the Windows backend to intercept WM_LBUTTONUP (single left-click).
     # pystray's default=True only fires on double-click on Windows.
@@ -2061,6 +2273,7 @@ def main():
             def _on_notify(self, wparam, lparam):
                 try:
                     if lparam == self.WM_LBUTTONUP:
+                        _trace_event("Tray left-click menu open start")
                         # Swap to profiles-only menu, show it (TrackPopupMenuEx is
                         # synchronous so it blocks until dismissed), then restore.
                         orig_menu = self.menu
@@ -2069,11 +2282,15 @@ def main():
                         super()._on_notify(wparam, self.WM_RBUTTONUP)
                         self.menu = orig_menu
                         self._update_menu()
+                        _trace_event("Tray left-click menu open end")
                     else:
+                        if lparam == self.WM_RBUTTONUP:
+                            _trace_event("Tray right-click menu open")
                         super()._on_notify(wparam, lparam)
                 except Exception:
-                    pass
+                    _logger.exception("Tray notify handler failed (lparam=%s)", lparam)
     except Exception:
+        _logger.exception("Failed to initialize pystray win32 backend; using default backend")
         _TrayIcon = pystray.Icon
 
     # Restart loop removed — let crashes surface naturally.
@@ -2084,7 +2301,13 @@ def main():
     )
     icon.menu = pystray.Menu(lambda: _build_full_menu(icon))
     _start_display_change_listener(lambda: icon)
-    icon.run()
+    _logger.info("Tray icon running")
+    try:
+        icon.run()
+    finally:
+        _heartbeat_stop.set()
+        _logger.info("Tray icon stopped")
+        _flush_log_handlers()
 
 
 if __name__ == "__main__":
