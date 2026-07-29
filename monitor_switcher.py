@@ -47,8 +47,9 @@ DCIT_SET_DPI_SCALE   = ctypes.c_uint32(-4).value
 # Index 0 → 100 %, index 1 → 125 %, …
 DPI_PERCENTS   = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500]
 PROFILE_COUNT  = 3
+RECENT_PROFILE_COUNT = 3
 REVERT_SECS    = 15
-APP_VERSION    = "0.19"
+APP_VERSION    = "0.20"
 
 # ═══════════════════════════════════════════════════════════════════════════ #
 # Config / profiles                                                           #
@@ -85,20 +86,45 @@ def open_windows_display_switch(mode):
 
 
 def _load_profiles():
-    try:
-        with open(CONFIG_FILE, "r") as fh:
-            data = json.load(fh)
-        profiles = data.get("profiles", [])
-    except Exception:
-        profiles = []
+    config = _load_config()
+    profiles = config.get("profiles", [])
     while len(profiles) < PROFILE_COUNT:
         profiles.append(None)
     return profiles[:PROFILE_COUNT]
 
 
+def _load_recent_profiles():
+    config = _load_config()
+    recents = config.get("recent_profiles", [])
+    return recents if isinstance(recents, list) else []
+
+
+def _load_config():
+    try:
+        with open(CONFIG_FILE, "r") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {"profiles": [], "recent_profiles": []}
+
+
 def _save_profiles(profiles):
+    config = _load_config()
+    config["profiles"] = profiles
+    _save_config(config)
+
+
+def _save_recent_profiles(recent_profiles):
+    config = _load_config()
+    config["recent_profiles"] = recent_profiles[:RECENT_PROFILE_COUNT]
+    _save_config(config)
+
+
+def _save_config(config):
     with open(CONFIG_FILE, "w") as fh:
-        json.dump({"profiles": profiles}, fh, indent=2)
+        json.dump(config, fh, indent=2)
 
 
 # ═══════════════════════════════════════════════════════════════════════════ #
@@ -840,6 +866,35 @@ def _switch_display_mode_with_identify(mode):
     """Switch display mode and show identify overlay shortly after."""
     if open_windows_display_switch(mode):
         threading.Timer(0.9, show_identify_overlay).start()
+        # Display mode updates settle asynchronously after DisplaySwitch.exe exits.
+        threading.Timer(1.6, _record_recent_profile_from_current).start()
+
+
+def _mode_key_to_display_switch_arg(mode_key, mode_summary=None):
+    """Map an internal mode key to DisplaySwitch.exe arguments."""
+    if mode_key == "internal":
+        return "/internal"
+    if mode_key == "external":
+        return "/external"
+    if mode_key == "clone":
+        return "/clone"
+    if mode_key == "extend":
+        return "/extend"
+    if mode_key == "single":
+        # Best effort: infer internal/external from summary text when available.
+        summary = (mode_summary or "").lower()
+        if "external" in summary:
+            return "/external"
+        return "/internal"
+    return None
+
+
+def _switch_to_mode_key(mode_key, mode_summary=None):
+    """Best-effort topology switch for a recorded mode key."""
+    arg = _mode_key_to_display_switch_arg(mode_key, mode_summary=mode_summary)
+    if not arg:
+        return False
+    return open_windows_display_switch(arg)
 
 
 def get_dpi_scale(device_name, retry_on_miss=True):
@@ -1048,6 +1103,61 @@ def _profile_summary(profile):
         monitor = _monitor_label(s.get("monitor_name", "monitor"))
         parts.append(f"{monitor} | {s['width']}×{s['height']} @{s['freq']}Hz | {s['scale']}%")
     return "  |  ".join(parts)
+
+
+def _recent_profile_summary(profile):
+    """One-line summary for recent history (mode + resolutions)."""
+    entries = _iter_profile_entries(profile)
+    if not entries:
+        return None
+    mode = profile.get("mode_summary") or "Mode: unknown"
+    parts = []
+    for idx, s in enumerate(entries, start=1):
+        parts.append(f"D{idx} {s['width']}×{s['height']} @{s['freq']}Hz")
+    return f"{mode}  |  {'  |  '.join(parts)}"
+
+
+def _recent_profile_signature(profile):
+    """Comparable signature used to de-duplicate recent history entries."""
+    entries = _iter_profile_entries(profile)
+    if not entries:
+        return None
+    rows = []
+    for s in entries:
+        rows.append((int(s["width"]), int(s["height"]), int(s["freq"])))
+    return (profile.get("mode_key"), tuple(rows))
+
+
+def _record_recent_profile_from_current():
+    """Capture current mode + resolution shape and store as most-recent."""
+    try:
+        current = {
+            "mode_key": None,
+            "mode_summary": "Mode: unknown",
+            "entries": _capture_profile_entries(),
+        }
+        mode_info = _get_display_mode_info()
+        current["mode_key"] = mode_info.get("mode_key")
+        current["mode_summary"] = mode_info.get("summary") or "Mode: unknown"
+
+        current_sig = _recent_profile_signature(current)
+        if current_sig is None:
+            return
+
+        history = _load_recent_profiles()
+        normalized_history = []
+        for entry in history:
+            if not isinstance(entry, dict):
+                continue
+            if _recent_profile_signature(entry) is None:
+                continue
+            normalized_history.append(entry)
+
+        deduped = [entry for entry in normalized_history if _recent_profile_signature(entry) != current_sig]
+        deduped.insert(0, current)
+        _save_recent_profiles(deduped[:RECENT_PROFILE_COUNT])
+    except Exception:
+        pass
 
 
 def _monitor_label(device_name):
@@ -1305,6 +1415,21 @@ def _capture_state():
         scale, _   = get_dpi_scale(dev)
         state[dev] = (w, h, freq, scale)
     return state
+
+
+def _on_settings_kept(icon=None, mark_unsaved=True):
+    """Common post-confirmation state sync for successful display changes."""
+    global _unsaved_change
+    if mark_unsaved:
+        _unsaved_change = True
+    _record_recent_profile_from_current()
+    with _last_known_lock:
+        _last_known_state.update(_capture_state())
+    try:
+        if icon is not None:
+            icon.title = f"Monitor Switcher  ·  {_current_state_summary()}"
+    except Exception:
+        pass
 
 
 def _check_external_change(icon):
@@ -1586,7 +1711,7 @@ def show_profiles_popup():
 
 
 def _build_profiles_menu(icon):
-    """Left-click menu: only non-empty profiles + current state header."""
+    """Left-click menu: current state, last-used snapshots, and saved profiles."""
     try:
         _refresh_display_state_for_menu()
         _check_external_change(icon)
@@ -1608,6 +1733,49 @@ def _build_profiles_menu(icon):
         items.append(pystray.MenuItem(f"  {mode_info['summary']}", lambda icon, item: None, enabled=False))
         items.append(pystray.Menu.SEPARATOR)
 
+        recents = _load_recent_profiles()
+        valid_recents = [p for p in recents if _recent_profile_signature(p) is not None][:RECENT_PROFILE_COUNT]
+        if valid_recents:
+            items.append(pystray.MenuItem("  Last used", lambda icon, item: None, enabled=False))
+            for recent in valid_recents:
+                summary = _recent_profile_summary(recent)
+                if not summary:
+                    continue
+
+                def make_apply_recent(p=recent):
+                    def action(icon, item):
+                        snap = capture_snapshot()
+                        original_mode = _get_display_mode_info().get("mode_key")
+                        target_mode = p.get("mode_key")
+                        switched_mode = _switch_to_mode_key(target_mode, mode_summary=p.get("mode_summary"))
+
+                        def apply_and_prompt():
+                            _apply_profile(p)
+
+                            def on_revert(s=snap, om=original_mode):
+                                if switched_mode:
+                                    _switch_to_mode_key(om)
+                                    threading.Timer(1.1, lambda: restore_snapshot(s)).start()
+                                else:
+                                    restore_snapshot(s)
+
+                            show_revert_dialog(
+                                on_keep=lambda i=icon: _on_settings_kept(icon=i, mark_unsaved=False),
+                                on_revert=on_revert,
+                            )
+
+                        if switched_mode:
+                            threading.Timer(1.1, apply_and_prompt).start()
+                        else:
+                            apply_and_prompt()
+                    return action
+
+                items.append(pystray.MenuItem(f"    {summary}", make_apply_recent()))
+        else:
+            items.append(pystray.MenuItem("  Last used: (none)", lambda icon, item: None, enabled=False))
+
+        items.append(pystray.Menu.SEPARATOR)
+
         filled = [(i, p) for i, p in enumerate(profiles) if p is not None]
         if filled:
             for i, prof in filled:
@@ -1619,7 +1787,10 @@ def _build_profiles_menu(icon):
                     def action(icon, item):
                         snap = capture_snapshot()
                         _apply_profile(p)
-                        show_revert_dialog(on_keep=lambda: None, on_revert=lambda s=snap: restore_snapshot(s))
+                        show_revert_dialog(
+                            on_keep=lambda i=icon: _on_settings_kept(icon=i, mark_unsaved=False),
+                            on_revert=lambda s=snap: restore_snapshot(s),
+                        )
                     return action
                 items.append(pystray.MenuItem(caption, make_apply()))
         else:
@@ -1677,7 +1848,7 @@ def _build_full_menu(icon):
                     snap = capture_snapshot()
                     _apply_profile(p)
                     show_revert_dialog(
-                        on_keep=lambda: None,
+                        on_keep=lambda i=icon: _on_settings_kept(icon=i, mark_unsaved=False),
                         on_revert=lambda s=snap: restore_snapshot(s),
                     )
                 return action
@@ -1727,14 +1898,7 @@ def _build_full_menu(icon):
                                 snap = capture_snapshot()
                                 apply_resolution(device, rw, rh, rf)
                                 def on_keep():
-                                    global _unsaved_change
-                                    _unsaved_change = True
-                                    with _last_known_lock:
-                                        _last_known_state.update(_capture_state())
-                                    try:
-                                        icon.title = f"Monitor Switcher  ·  {_current_state_summary()}"
-                                    except Exception:
-                                        pass
+                                    _on_settings_kept(icon=icon, mark_unsaved=True)
                                 show_revert_dialog(on_keep=on_keep, on_revert=lambda s=snap: restore_snapshot(s))
                             except Exception:
                                 # Silently fail if resolution change fails
@@ -1759,14 +1923,7 @@ def _build_full_menu(icon):
                                 if not set_dpi_scale(device, scale):
                                     return
                                 def on_keep():
-                                    global _unsaved_change
-                                    _unsaved_change = True
-                                    with _last_known_lock:
-                                        _last_known_state.update(_capture_state())
-                                    try:
-                                        icon.title = f"Monitor Switcher  ·  {_current_state_summary()}"
-                                    except Exception:
-                                        pass
+                                    _on_settings_kept(icon=icon, mark_unsaved=True)
                                 show_revert_dialog(on_keep=on_keep, on_revert=lambda s=snap: restore_snapshot(s))
                             except Exception:
                                 # Silently fail if scale change fails
